@@ -6,6 +6,7 @@
 #include "../../../../../state/activity/vanilla/homecoming/runtime.h"
 #include "../../../../../state/activity/vanilla/homecoming/prologue.h"
 #include "activity_keepalive_push.h"
+#include "../../../paired_world_membership.h"
 #include "../../../../../state/activity/gateway/runtime.h"
 #include "../../../../../state/activity/deadly_trial/runtime.h"
 #include "../../../../../state/activity/beyond_infinity/runtime.h"
@@ -157,6 +158,8 @@ constexpr std::uint32_t kOmegaForestRegionHash = 0x47EA4CEAU;
             session, scratch, snapshot, key, nextNonce, scratch.framed, framedSize);
     }
     state::activity::membership::RegionView currentSource{};
+    const auto pairedMemberMask = middleware::bap::activity_message::replicate_membership::remote_human_slot_mask(
+        snapshot.membershipWire);
     complete = complete
                && (!lease.pinned
                    || gameplay::group::validate_host_activity_lineage(lease))
@@ -164,7 +167,8 @@ constexpr std::uint32_t kOmegaForestRegionHash = 0x47EA4CEAU;
                    session, session.activity.lineage, boundLineageLease)
                && state::activity::membership::snapshot_region_view(
                    snapshot.regionSource, snapshot.sourceHostRegion, currentSource)
-               && framedSize != 0 && framedSize <= response.size();
+               && framedSize != 0 && framedSize <= response.size()
+               && paired_world_frame_current_locked(session, pairedMemberMask);
     if (!complete) {
         if (framedSize != 0) {
             SecureZeroMemory(scratch.framed.data(), framedSize);
@@ -296,7 +300,8 @@ bool consume_activity_keepalive(Session& session,
                 state::activity::mission_run_generation(),now)
             || state::activity::vanilla::homecoming::transit::membership_due(session.activity.instance,
                 state::activity::mission_run_generation(),now));
-    const bool keepaliveDue = now >= session.activity.keepaliveDueTick
+    const bool pairedMembershipDue = paired_world_membership_due_locked(session, now);
+    const bool keepaliveDue = pairedMembershipDue || now >= session.activity.keepaliveDueTick
         || endingMembershipDue
         || (!session.activity.joinedForeignSession
             && (state::activity::omega_presentation::publication_due(now)
@@ -350,7 +355,7 @@ bool consume_activity_keepalive(Session& session,
             session.activity.advertisedRegion,
             mutation,
             refresh,
-            endingMembershipDue)) {
+            endingMembershipDue || pairedMembershipDue)) {
         return false;
     }
     if (!burstDue && !keepaliveDue && !refresh.regionChanged) {
@@ -384,7 +389,8 @@ bool consume_activity_keepalive(Session& session,
                         || gameplay::group::validate_host_activity_lineage(
                             staging.advertisementLease))
                     && retained_region_lineage_is_current_locked(
-                        session, session.activity.lineage, staging.boundLineageLease);
+                        session, session.activity.lineage, staging.boundLineageLease)
+                    && paired_world_frame_current_locked(session, staging.pairedMemberMask);
     if (complete) {
         complete = state::activity::membership::commit(mutation);
     }
@@ -403,6 +409,7 @@ bool consume_activity_keepalive(Session& session,
     commit_staged_roster(session);
     session.activity.vendorPopulationRevision=vendorRevision;
     if(refresh.publishesMembership) {
+        settle_paired_world_membership_locked(session, staging.pairedMemberMask);
         state::activity::omega_ending::note_membership_published(session.activity.instance,
             state::activity::mission_run_generation(),now);
         runtime::activity::native_activity_transit::note_membership_published(

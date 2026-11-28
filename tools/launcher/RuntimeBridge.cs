@@ -13,8 +13,8 @@ using System.Threading.Tasks;
 
 namespace MultiDawn.Launcher
 {
-    /** Launcher IPC for native social intent and preflight observations; no account or gameplay packets. */
-    internal sealed class RuntimeBridge : IDisposable
+    /** Authenticated local IPC for social intent, world observations and the paired game session. */
+    internal sealed partial class RuntimeBridge : IDisposable
     {
         private sealed class NativeConnection
         {
@@ -24,6 +24,7 @@ namespace MultiDawn.Launcher
             internal long Generation;
             internal int Protocol;
             internal bool WorldProbeCapable;
+            internal bool GameCapable;
             internal readonly string Epoch = Guid.NewGuid().ToString("N").ToUpperInvariant();
             internal NativeConnection(string name)
             {
@@ -46,6 +47,8 @@ namespace MultiDawn.Launcher
             internal readonly string Nonce;
             internal readonly long Started;
             internal bool Delivered, Complete;
+            internal bool Ready, LocalOpen, PeerOpen, Opened, Closed;
+            internal ulong Sent, Received;
 
             internal WorldProbe(NativeConnection connection, InviteRecord invite, string nonce, long started)
             { Connection = connection; Invite = invite; Nonce = nonce; Started = started; }
@@ -81,6 +84,7 @@ namespace MultiDawn.Launcher
         private int remoteProtocol;
         private string remoteEpoch = "-";
         private string remoteWorldEpoch = "-";
+        private string remoteGameEpoch = "-";
         private ulong runtimeRevision = 1, remoteRevision;
         private bool remoteRuntimeKnown;
         internal readonly string PipeId = Guid.NewGuid().ToString("N");
@@ -96,6 +100,7 @@ namespace MultiDawn.Launcher
             invitations = new InviteLedger(clock); this.clock = clock;
             cancellation = lifetime.Token;
             session.ConnectionControlReceived += ControlReceived;
+            session.ConnectionGameReceived += GameReceived;
             session.PeerChanged += PeerChanged;
             long generation; string identityKey;
             session.ConnectionSnapshot(out generation, out identityKey);
@@ -173,6 +178,7 @@ namespace MultiDawn.Launcher
                 info.EnvironmentVariables["DAWN_COMPANION_PAIR_GENERATION"] = context.PairGeneration.ToString(CultureInfo.InvariantCulture);
                 info.EnvironmentVariables["DAWN_COMPANION_PEER_ID"] = context.PeerSteamId.ToString(CultureInfo.InvariantCulture);
                 info.EnvironmentVariables["DAWN_COMPANION_WORLD_PROBE"] = "1";
+                info.EnvironmentVariables["DAWN_COMPANION_GAME_HANDOFF"] = "1";
                 info.EnvironmentVariables["DAWN_NATIVE_ADDRESS_RESOLUTION"] = "1";
                 info.EnvironmentVariables["DAWN_NATIVE_SESSION_TRACE"] = "1";
                 info.EnvironmentVariables["DAWN_NATIVE_IDENTITY_OBSERVATION"] = "1";
@@ -192,6 +198,8 @@ namespace MultiDawn.Launcher
                     if (native.Protocol != 3) return "Native test: the local game companion needs protocol 3.";
                     if (!remoteRunning || remoteProtocol < 2 || !InviteLedger.Token(remoteEpoch))
                         return "Native test: local game connected; waiting for the partner's game.";
+                    if (worldProbe != null && worldProbe.Opened && CurrentGameLocked(worldProbe, worldProbe.Invite.Ticket, worldProbe.Nonce))
+                        return "Native test: both games opened the Tower connection. Check whether the other Guardian is visible.";
                     return "Native test: both game companions connected. Shared gameplay remains unavailable.";
                 }
             }
@@ -200,6 +208,7 @@ namespace MultiDawn.Launcher
         internal string PeerEpochForTest { get { lock (sync) return remoteEpoch; } }
         internal int PeerProtocolForTest { get { lock (sync) return remoteProtocol; } }
         internal bool PeerSupportsWorldProbeForTest { get { lock (sync) return remoteRunning && remoteProtocol >= 2 && remoteWorldEpoch == remoteEpoch; } }
+        internal bool PeerSupportsGameForTest { get { lock (sync) return remoteRunning && remoteProtocol >= 2 && remoteGameEpoch == remoteEpoch; } }
         internal bool AcceptedIntentForTest { get { lock (sync) return invitations.Outgoing != null && invitations.Outgoing.Accepted; } }
         internal string IncomingTicketForTest { get { lock (sync) return invitations.Incoming == null ? "" : invitations.Incoming.Ticket; } }
         internal Task ExpireForTest() { return ExpireInvitationsAsync(); }
@@ -229,23 +238,23 @@ namespace MultiDawn.Launcher
             info.EnvironmentVariables["DAWN_SESSION_MODE"] = "solo";
         }
 
-        private void Enqueue(Func<Task> action, long generation)
+        private Task Enqueue(Func<Task> action, long generation)
         {
-            bool overflow = false;
+            Task work = null;
             lock (queueLock)
             {
-                if (Thread.VolatileRead(ref queuedCount) >= 32) overflow = true;
-                else
+                if (Thread.VolatileRead(ref queuedCount) < 32)
                 {
                     Interlocked.Increment(ref queuedCount);
-                    queued = queued.ContinueWith(async delegate {
+                    work = queued = queued.ContinueWith(async delegate {
                         try { if (!cancellation.IsCancellationRequested) await action().ConfigureAwait(false); }
                         finally { Interlocked.Decrement(ref queuedCount); }
                     }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).Unwrap();
                 }
             }
-            if (overflow) { session.Disconnect(generation); return; }
-            Observe(queued);
+            if (work == null) { session.Disconnect(generation); return Task.FromResult(0); }
+            Observe(work);
+            return work;
         }
 
         private void ControlReceived(long generation, string source, string message)
@@ -266,7 +275,7 @@ namespace MultiDawn.Launcher
                 if (generation == boundGeneration && boundPeer == peerKey) return;
                 boundGeneration = generation; boundPeer = peerKey; remoteId = 0; remoteRunning = false; remoteName = "Paired player";
                 remoteProtocol = 0; remoteEpoch = "-"; remoteRevision = 0; remoteRuntimeKnown = false;
-                remoteWorldEpoch = "-"; worldProbe = null;
+                remoteWorldEpoch = remoteGameEpoch = "-"; worldProbe = null;
                 close = native; native = null;
                 if (close != null && close.Authenticated) AdvanceRuntimeLocked();
                 invitations.SetContext(null);
@@ -280,6 +289,14 @@ namespace MultiDawn.Launcher
         private async Task ReceiveControlAsync(long generation, string source, string message)
         {
             lock (sync) if (!CurrentControl(generation, source)) return;
+            if (message.StartsWith("GAME1 CAP ", StringComparison.Ordinal)) {
+                string epoch = message.Substring("GAME1 CAP ".Length);
+                lock (sync) {
+                    if (CurrentControl(generation, source) && InviteLedger.Token(epoch) && remoteRunning && remoteEpoch == epoch)
+                        remoteGameEpoch = epoch;
+                }
+                return;
+            }
             if (!message.StartsWith("SOCIAL1 ", StringComparison.Ordinal) && !message.StartsWith("SOCIAL2 ", StringComparison.Ordinal)
                 && !message.StartsWith("WORLD1 ", StringComparison.Ordinal)) return;
             try
@@ -373,6 +390,7 @@ namespace MultiDawn.Launcher
         private WorldProbe StartWorldProbeLocked(NativeConnection connection, InviteRecord record, string nonce)
         {
             if (record == null) return null;
+            if (worldProbe != null && worldProbe.Opened && !worldProbe.Closed && worldProbe.Invite.Active) return null;
             // Keep even a completed attempt until its accepted ticket is retired.
             if (worldProbe != null && WorldInviteLocked(worldProbe.Connection, worldProbe.Invite.Ticket,
                     worldProbe.Invite.Outgoing) == worldProbe.Invite) return null;
@@ -475,7 +493,7 @@ namespace MultiDawn.Launcher
                     if (pairingHost || !CurrentWorldProbeLocked(attempt) || !attempt.Delivered
                         || attempt.Connection != connection || attempt.Invite.Outgoing
                         || attempt.Invite.Ticket != fields[1] || attempt.Nonce != fields[2]) return;
-                    attempt.Complete = true;
+                    attempt.Complete = true; attempt.Ready = fields[0] == "WORLD1_READY";
                 }
             }
             if (attempt == null) {
@@ -495,7 +513,7 @@ namespace MultiDawn.Launcher
                 Task write;
                 lock (sync) {
                     if (!CurrentWorldProbeLocked(attempt)) return;
-                    if (finish) attempt.Complete = true;
+                    if (finish) { attempt.Complete = true; attempt.Ready = message.StartsWith("WORLD1_READY ", StringComparison.Ordinal); }
                     else attempt.Delivered = true;
                     // Start the exact native write after revalidating the accepted ticket and lane.
                     write = WriteFrameCoreAsync(target.Pipe, message, cancellation);
@@ -537,7 +555,7 @@ namespace MultiDawn.Launcher
         private async Task ExpireInvitationsAsync()
         {
             List<InviteRecord> expired;
-            lock (sync) expired = invitations.Expire();
+            lock (sync) expired = invitations.Expire(worldProbe != null && worldProbe.Opened && !worldProbe.Closed ? worldProbe.Invite : null);
             await NotifyRevokedAsync(expired, true).ConfigureAwait(false);
         }
 
@@ -560,7 +578,7 @@ namespace MultiDawn.Launcher
                         return;
                     }
                     remoteId = id; remoteName = name; remoteRunning = protocol != 0;
-                    if (remoteEpoch != epoch || protocol < 2) remoteWorldEpoch = "-";
+                    if (remoteEpoch != epoch || protocol < 2) remoteWorldEpoch = remoteGameEpoch = "-";
                     remoteRuntimeKnown = true; remoteRevision = revision; remoteEpoch = epoch; remoteProtocol = protocol;
                     revoked = UpdateInvitationsLocked(); destination = CurrentNativeLocked(native) ? native : null;
                 }
@@ -606,6 +624,10 @@ namespace MultiDawn.Launcher
 
         private async Task ReceiveNativeAsync(NativeConnection connection, string[] fields)
         {
+            if (connection.Protocol == 3 && fields[0].StartsWith("GAME1_", StringComparison.Ordinal)) {
+                await ReceiveNativeGameAsync(connection, fields).ConfigureAwait(false);
+                return;
+            }
             if (connection.Protocol == 3 && fields[0].StartsWith("WORLD1_", StringComparison.Ordinal)) {
                 await ReceiveNativeWorldAsync(connection, fields).ConfigureAwait(false);
                 return;
@@ -675,18 +697,20 @@ namespace MultiDawn.Launcher
         private async Task PublishProfileAsync()
         {
             if (!session.IsPaired || cancellation.IsCancellationRequested) return;
-            bool running, worldCap; long generation; int protocol; string epoch; ulong revision;
+            bool running, worldCap, gameCap; long generation; int protocol; string epoch; ulong revision;
             lock (sync) {
                 generation = boundGeneration; running = CurrentNativeLocked(native);
                 // Protocol three advertises ticketed invitations as version two.
                 // The optional world exchange announces its own capability and epoch.
                 protocol = running ? Math.Min(native.Protocol, 2) : 0; epoch = running ? native.Epoch : "-"; revision = runtimeRevision;
                 worldCap = running && native.WorldProbeCapable;
+                gameCap = worldCap && native.GameCapable;
             }
             try {
                 await session.SendControlAsync("SOCIAL1 PROFILE " + localId.ToString(CultureInfo.InvariantCulture) + " " + Hex(localName) + " " + (running ? "1" : "0"), generation).ConfigureAwait(false);
                 await session.SendControlAsync("SOCIAL2 RUNTIME " + localId.ToString(CultureInfo.InvariantCulture) + " " + Hex(localName) + " " + epoch + " " + protocol.ToString(CultureInfo.InvariantCulture) + " " + revision.ToString(CultureInfo.InvariantCulture), generation).ConfigureAwait(false);
                 if (worldCap) await session.SendControlAsync("WORLD1 CAP " + epoch, generation).ConfigureAwait(false);
+                if (gameCap) await session.SendControlAsync("GAME1 CAP " + epoch, generation).ConfigureAwait(false);
             }
             catch (IOException) { }
             catch (OperationCanceledException) { }
@@ -813,7 +837,7 @@ namespace MultiDawn.Launcher
 
         internal static async Task WriteFrameAsync(Stream stream, SemaphoreSlim writes, string message, CancellationToken cancellation)
         {
-            ValidateText(message, 1024, false);
+            ValidateText(message, NativeFrameLimit(message), false);
             await writes.WaitAsync(cancellation).ConfigureAwait(false);
             try { await WriteFrameCoreAsync(stream, message, cancellation).ConfigureAwait(false); }
             finally { writes.Release(); }
@@ -821,7 +845,7 @@ namespace MultiDawn.Launcher
 
         private static async Task WriteFrameCoreAsync(Stream stream, string message, CancellationToken cancellation)
         {
-            ValidateText(message, 1024, false);
+            ValidateText(message, NativeFrameLimit(message), false);
             byte[] text = Encoding.ASCII.GetBytes(message), frame = new byte[message.Length + 4];
             byte[] length = BitConverter.GetBytes(text.Length);
             if (!BitConverter.IsLittleEndian) Array.Reverse(length);
@@ -851,11 +875,13 @@ namespace MultiDawn.Launcher
                     await ReadExactlyAsync(stream, header, 1, 3, timeout.Token).ConfigureAwait(false);
                     if (!BitConverter.IsLittleEndian) Array.Reverse(header);
                     int size = BitConverter.ToInt32(header, 0);
-                    if (size < 1 || size > 1024) throw new IOException("Invalid native frame size.");
+                    if (size < 1 || size > MaximumGamePipeFrame) throw new IOException("Invalid native frame size.");
                     byte[] body = new byte[size];
                     await ReadExactlyAsync(stream, body, 0, size, timeout.Token).ConfigureAwait(false);
                     foreach (byte value in body) if (value < 32 || value > 126) throw new IOException("Invalid native frame encoding.");
-                    return Encoding.ASCII.GetString(body);
+                    string message = Encoding.ASCII.GetString(body);
+                    if (size > NativeFrameLimit(message)) throw new IOException("Oversized native control frame.");
+                    return message;
                 }
             }
         }
@@ -943,7 +969,7 @@ namespace MultiDawn.Launcher
                 ended = "SOCIAL2 RUNTIME " + localId.ToString(CultureInfo.InvariantCulture) + " " + Hex(localName) + " - 0 " + runtimeRevision.ToString(CultureInfo.InvariantCulture);
             }
             Observe(TrySendControlAsync(ended, generation));
-            session.ConnectionControlReceived -= ControlReceived; session.PeerChanged -= PeerChanged;
+            session.ConnectionControlReceived -= ControlReceived; session.ConnectionGameReceived -= GameReceived; session.PeerChanged -= PeerChanged;
             lifetime.Cancel();
             if (close != null) close.Pipe.Dispose();
         }

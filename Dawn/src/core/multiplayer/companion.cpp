@@ -28,6 +28,17 @@ InvitationPreflightState g_preflight{};
 InvitationPreflightState g_tracePreflight{};
 bool g_tracePreflightEnabled{};
 bool g_worldProbeEnabled{};
+bool g_gameHandoffEnabled{}, g_gamePipeFailed{};
+// This event is usable once, after the exact request has been answered positively.
+WorldProbeEvent g_handoffCandidate{};
+struct WorldChannel {
+    WorldProbeToken token{};
+    std::uint64_t deadline{}, sent{}, received{};
+    bool active{};
+    std::size_t head{}, count{};
+    std::array<WorldFrame, 16> queue{};
+};
+WorldChannel g_channel{};
 constexpr std::uint64_t kGuestTicketLifetime = 60'000;
 std::array<char, 33> g_guestWorldTicket{};
 std::uint64_t g_guestWorldDeadline{}, g_hostProbeDeadline{};
@@ -50,6 +61,8 @@ void reset_world_probe() noexcept {
     clear_guest_probe();
     g_hostProbeDeadline = 0;
     g_hostProbe = {};
+    g_handoffCandidate = {};
+    g_channel = {};
 }
 
 void clear_ticketed_invitation() noexcept {
@@ -92,8 +105,9 @@ void clear_ticketed_invitation() noexcept {
 }
 
 [[nodiscard]] bool send_locked(const protocol::Message& message, DWORD timeout = 250) noexcept {
-    if (g_pipe == INVALID_HANDLE_VALUE || message.size == 0 || message.size > protocol::kMaximumMessage) return false;
-    std::array<char, protocol::kMaximumMessage + 4> frame{};
+    if (g_pipe == INVALID_HANDLE_VALUE || message.size == 0 || message.size > protocol::kMaximumGameMessage
+        || (message.size > protocol::kMaximumMessage && (!g_gameHandoffEnabled || !protocol::game_data(message.view())))) return false;
+    std::array<char, protocol::kMaximumGameMessage + 4> frame{};
     for (unsigned index = 0; index < 4; ++index) frame[index] = static_cast<char>((message.size >> (index * 8U)) & 0xFFU);
     std::memcpy(frame.data() + 4, message.bytes.data(), message.size);
     return transfer(g_pipe, true, frame.data(), static_cast<DWORD>(message.size + 4), timeout);
@@ -104,7 +118,7 @@ void clear_ticketed_invitation() noexcept {
     if (!transfer(g_pipe, false, header.data(), static_cast<DWORD>(header.size()), timeout)) return false;
     std::uint32_t size = 0;
     for (unsigned index = 0; index < 4; ++index) size |= static_cast<std::uint32_t>(header[index]) << (index * 8U);
-    if (size == 0 || size > protocol::kMaximumMessage) return false;
+    if (size == 0 || size > (g_gameHandoffEnabled ? protocol::kMaximumGameMessage : protocol::kMaximumMessage)) return false;
     message = {};
     message.size = size;
     return transfer(g_pipe, false, message.bytes.data(), size, timeout);
@@ -123,6 +137,7 @@ void close_locked() noexcept {
     g_tracePreflight = {};
     g_tracePreflightEnabled = false;
     g_worldProbeEnabled = false;
+    g_gameHandoffEnabled = g_gamePipeFailed = false;
     reset_world_probe();
     g_localEpoch = {};
     g_pairGeneration = g_companionGeneration = 0;
@@ -262,6 +277,74 @@ void report(const char* result) noexcept {
     return g_worldProbeEnabled && g_pipe != INVALID_HANDLE_VALUE && g_peerGameRunning && g_invitations.ready();
 }
 
+[[nodiscard]] bool channel_current_locked(const WorldProbeToken& token, std::uint64_t now) noexcept {
+    return g_gameHandoffEnabled && !g_gamePipeFailed && world_context_locked()
+        && g_channel.token.ticket.front() != '\0' && token == g_channel.token
+        && (g_channel.active || now < g_channel.deadline);
+}
+
+[[nodiscard]] bool begin_game_message(protocol::Message& message, std::string_view prefix,
+                                      const WorldProbeToken& token) noexcept {
+    return protocol::append(message, prefix) && protocol::append(message, {token.ticket.data(), 32})
+        && protocol::append(message, " ") && protocol::append(message, {token.nonce.data(), 32});
+}
+
+// Stop on a partial pipe write: retrying it as a new frame could misalign the stream.
+[[nodiscard]] bool send_game_locked(const protocol::Message& message) noexcept {
+    if (!g_gamePipeFailed && send_locked(message, 25)) return true;
+    g_gamePipeFailed = true;
+    return false;
+}
+
+void close_channel_locked() noexcept {
+    if (g_channel.token.ticket.front() != '\0') {
+        protocol::Message message{};
+        if (begin_game_message(message, "GAME1_CLOSE ", g_channel.token)) (void)send_game_locked(message);
+    }
+    g_channel = {};
+}
+
+void replace_game_ticket_locked(std::string_view ticket) noexcept {
+    if (ticket != g_handoffCandidate.token.ticket.data()) g_handoffCandidate = {};
+    if (g_channel.token.ticket.front() && ticket != g_channel.token.ticket.data()) close_channel_locked();
+}
+
+[[nodiscard]] bool receive_game_locked(const protocol::Fields& fields, std::uint64_t now) noexcept {
+    const auto command = fields.values[0];
+    const bool publication = command == "GAME1_P";
+    const bool data = publication || command == "GAME1_D";
+    if ((!data && command != "GAME1_OPEN" && command != "GAME1_CLOSE")
+        || fields.count != (data ? 5U : 3U)
+        || !protocol::ticket(fields.values[1]) || !protocol::ticket(fields.values[2])) return false;
+    WorldProbeToken token{};
+    std::memcpy(token.ticket.data(), fields.values[1].data(), 32);
+    std::memcpy(token.nonce.data(), fields.values[2].data(), 32);
+    if (command == "GAME1_CLOSE") {
+        if (token == g_channel.token) g_channel = {};
+        if (token == g_handoffCandidate.token) g_handoffCandidate = {};
+        return true;
+    }
+    if (!channel_current_locked(token, now)) return true; // A late queued frame from an earlier scope.
+    if (command == "GAME1_OPEN") { g_channel.active = true; return true; }
+    std::uint64_t sequence{};
+    if (!g_channel.active || fields.values[3].front() == '0'
+        || !protocol::decimal(fields.values[3], sequence) || sequence == 0
+        || g_channel.received == UINT64_MAX || sequence != g_channel.received + 1
+        || g_channel.count == g_channel.queue.size()) {
+        close_channel_locked();
+        return true;
+    }
+    auto& frame = g_channel.queue[(g_channel.head + g_channel.count) % g_channel.queue.size()];
+    frame.kind = publication ? WorldFrameKind::publication : WorldFrameKind::datagram;
+    if (!protocol::decode_game_payload(fields.values[4], frame.bytes, frame.size)) {
+        close_channel_locked();
+        return true;
+    }
+    ++g_channel.count;
+    g_channel.received = sequence;
+    return true;
+}
+
 [[nodiscard]] bool receive_world_locked(const protocol::Fields& fields, std::uint64_t now,
                                         WorldProbeEvent& event) noexcept {
     const bool request = fields.values[0] == "WORLD1_PROBE";
@@ -289,6 +372,7 @@ void report(const char* result) noexcept {
         candidate.kind = fields.values[0] == "WORLD1_READY" ? WorldProbeKind::ready : WorldProbeKind::unavailable;
         candidate.deadline = g_hostProbeDeadline;
         g_hostProbeDeadline = 0;
+        if (candidate.kind == WorldProbeKind::ready && g_gameHandoffEnabled) g_handoffCandidate = candidate;
     }
     event = candidate;
     return true;
@@ -299,6 +383,8 @@ void revoke_world_probe_locked(std::string_view ticket) noexcept {
         clear_guest_probe();
     }
     if (ticket == g_hostProbe.ticket.data()) g_hostProbeDeadline = 0;
+    if (ticket == g_handoffCandidate.token.ticket.data()) g_handoffCandidate = {};
+    if (ticket == g_channel.token.ticket.data()) g_channel = {};
 }
 
 /** Optional child-process pins use bounded positive decimal fields; empty is not absent. */
@@ -422,6 +508,13 @@ bool initialize() noexcept {
         if (worldRequested) {
             protocol::Message capability{};
             g_worldProbeEnabled = protocol::append(capability, "WORLD1_CAP") && send_locked(capability);
+            const bool gameRequested = g_worldProbeEnabled
+                && GetEnvironmentVariableW(L"DAWN_COMPANION_GAME_HANDOFF", trace.data(), static_cast<DWORD>(trace.size())) == 1
+                && trace[0] == L'1';
+            if (gameRequested) {
+                protocol::Message gameCapability{};
+                g_gameHandoffEnabled = protocol::append(gameCapability, "GAME1_CAP") && send_locked(gameCapability);
+            }
         }
     }
     else close_locked();
@@ -439,17 +532,21 @@ void service(std::uint64_t now, InvitationPreflightObservation* traced, WorldPro
     if (traced != nullptr) *traced = {};
     if (world != nullptr) *world = {};
     if (!TryAcquireSRWLockExclusive(&g_lock)) return;
-    bool failed = false;
+    bool failed = g_gamePipeFailed;
     std::array<char, 33> traceTicket{};
     WorldProbeEvent worldEvent{};
-    for (unsigned budget = 0; g_pipe != INVALID_HANDLE_VALUE && budget < 8; ++budget) {
+    // Under a burst, leave the next frame in the pipe until the game callback
+    // drains the bounded queue. The launcher then applies TCP backpressure.
+    const unsigned frameBudget = g_gameHandoffEnabled ? 32U : 8U;
+    for (unsigned budget = 0; !failed && g_pipe != INVALID_HANDLE_VALUE && budget < frameBudget; ++budget) {
+        if (g_channel.count == g_channel.queue.size()) break;
         std::array<unsigned char, 4> peek{};
         DWORD copied = 0, available = 0;
         if (!PeekNamedPipe(g_pipe, peek.data(), static_cast<DWORD>(peek.size()), &copied, &available, nullptr)) { failed = true; break; }
         if (copied < 4) break;
         std::uint32_t size = 0;
         for (unsigned index = 0; index < 4; ++index) size |= static_cast<std::uint32_t>(peek[index]) << (index * 8U);
-        if (size == 0 || size > protocol::kMaximumMessage) { failed = true; break; }
+        if (size == 0 || size > (g_gameHandoffEnabled ? protocol::kMaximumGameMessage : protocol::kMaximumMessage)) { failed = true; break; }
         if (available < size + 4) break;
         protocol::Message message;
         protocol::Fields fields;
@@ -484,6 +581,7 @@ void service(std::uint64_t now, InvitationPreflightObservation* traced, WorldPro
             g_preflight.replace(fields.values[2]);
             g_tracePreflight.replace(fields.values[2]);
             if (fields.values[2] != g_guestWorldTicket.data()) clear_guest_probe();
+            replace_game_ticket_locked(fields.values[2]);
             continue;
         }
         if (g_version >= protocol::kIntentVersion && fields.values[0] == "ACCEPTED") {
@@ -494,6 +592,7 @@ void service(std::uint64_t now, InvitationPreflightObservation* traced, WorldPro
                 || !g_invitations.accepted(peer, fields.values[2], ttl, now, &fresh)) { failed = true; break; }
             g_preflight.replace(fields.values[2]);
             g_tracePreflight.replace(fields.values[2]);
+            replace_game_ticket_locked(fields.values[2]);
             if (g_tracePreflightEnabled && fresh) {
                 std::memcpy(traceTicket.data(), fields.values[2].data(), fields.values[2].size());
             }
@@ -520,6 +619,10 @@ void service(std::uint64_t now, InvitationPreflightObservation* traced, WorldPro
             if (!receive_world_locked(fields, now, worldEvent)) { failed = true; break; }
             continue;
         }
+        if (g_gameHandoffEnabled && fields.values[0].starts_with("GAME1_")) {
+            if (!receive_game_locked(fields, now)) { failed = true; break; }
+            continue;
+        }
         if (g_version == protocol::kVersion && fields.values[0] == "INVITEFROM" && fields.count == 3) {
             std::uint64_t sender = 0;
             std::array<char, steam::social::kConnectCapacity> connect{};
@@ -534,6 +637,9 @@ void service(std::uint64_t now, InvitationPreflightObservation* traced, WorldPro
     g_invitations.expire(now);
     g_preflight.expire(now);
     g_tracePreflight.expire(now);
+    if (g_handoffCandidate.deadline && now >= g_handoffCandidate.deadline) g_handoffCandidate = {};
+    if (g_channel.deadline && !g_channel.active && now >= g_channel.deadline) close_channel_locked();
+    if (g_gamePipeFailed) failed = true;
     if (g_pipe != INVALID_HANDLE_VALUE && now > g_lastReceived && now - g_lastReceived > 15000) failed = true;
     InvitationPreflightObservation traceObservation{};
     const bool traceVerified = !failed && g_tracePreflightEnabled
@@ -684,8 +790,80 @@ bool respond_world_probe(const WorldProbeEvent& request, bool ready) noexcept {
         && request.token.ticket == g_guestWorldTicket;
     if (current) g_guestProbeAvailable = false;
     const bool sent = current && send_locked(message, 50);
+    if (sent && ready && g_gameHandoffEnabled) g_handoffCandidate = request;
     ReleaseSRWLockExclusive(&g_lock);
     return sent;
+}
+
+bool open_world_handoff(const WorldProbeEvent& event) noexcept {
+    AcquireSRWLockExclusive(&g_lock);
+    const auto now = GetTickCount64();
+    const bool valid = g_gameHandoffEnabled && !g_gamePipeFailed && world_context_locked()
+        && event == g_handoffCandidate && event.generation == g_companionGeneration && now < event.deadline
+        && ((event.kind == WorldProbeKind::ready && g_invitations.current(g_peer, event.token.ticket.data(), now))
+            || (event.kind == WorldProbeKind::request && event.token.ticket == g_guestWorldTicket && now < g_guestWorldDeadline));
+    bool opened = false;
+    if (valid) {
+        g_handoffCandidate = {};
+        close_channel_locked();
+        protocol::Message message{};
+        if (begin_game_message(message, "GAME1_OPEN ", event.token) && send_game_locked(message)) {
+            g_channel.token = event.token;
+            g_channel.deadline = now + 10'000;
+            opened = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    return opened;
+}
+
+bool world_handoff_current(const WorldProbeToken& token) noexcept {
+    AcquireSRWLockShared(&g_lock);
+    const bool current = channel_current_locked(token, GetTickCount64());
+    ReleaseSRWLockShared(&g_lock);
+    return current;
+}
+
+bool send_world_frame(const WorldProbeToken& token, WorldFrameKind kind,
+                      std::span<const std::uint8_t> bytes) noexcept {
+    if (bytes.empty() || bytes.size() > kWorldFrameMaxBytes
+        || (kind != WorldFrameKind::publication && kind != WorldFrameKind::datagram)) return false;
+    AcquireSRWLockExclusive(&g_lock);
+    bool sent = false;
+    if (channel_current_locked(token, GetTickCount64()) && g_channel.active && g_channel.sent != UINT64_MAX) {
+        protocol::Message message{};
+        std::array<char, 24> sequence{};
+        const auto next = g_channel.sent + 1;
+        const int size = std::snprintf(sequence.data(), sequence.size(), " %llu ", static_cast<unsigned long long>(next));
+        if (size > 0 && static_cast<std::size_t>(size) < sequence.size()
+            && begin_game_message(message, kind == WorldFrameKind::publication ? "GAME1_P " : "GAME1_D ", token)
+            && protocol::append(message, {sequence.data(), static_cast<std::size_t>(size)})
+            && protocol::append_game_payload(message, bytes) && send_game_locked(message)) {
+            g_channel.sent = next;
+            sent = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    return sent;
+}
+
+bool take_world_frame(const WorldProbeToken& token, WorldFrame& frame) noexcept {
+    AcquireSRWLockExclusive(&g_lock);
+    const bool found = channel_current_locked(token, GetTickCount64()) && g_channel.active && g_channel.count;
+    if (found) {
+        frame = g_channel.queue[g_channel.head];
+        g_channel.head = (g_channel.head + 1) % g_channel.queue.size();
+        --g_channel.count;
+    } else frame = {};
+    ReleaseSRWLockExclusive(&g_lock);
+    return found;
+}
+
+void close_world_handoff(const WorldProbeToken& token) noexcept {
+    AcquireSRWLockExclusive(&g_lock);
+    if (token == g_handoffCandidate.token) g_handoffCandidate = {};
+    if (token == g_channel.token) close_channel_locked();
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 } // namespace dawn::core::multiplayer

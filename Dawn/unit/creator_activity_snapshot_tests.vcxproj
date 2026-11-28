@@ -13,6 +13,9 @@
     <ClCompile Include="..\src\state\activity\membership\activity_membership_query.cpp" />
     <ClCompile Include="..\src\state\activity\destination\activity_destination_validation.cpp" />
     <ClCompile Include="..\src\state\activity\activity_session_lookup.cpp" />
+    <ClCompile Include="..\src\middleware\bap\activity_message\activity_membership_member_writer.cpp" />
+    <ClCompile Include="..\src\middleware\gameplay\descriptor\join_descriptor.cpp" />
+    <ClCompile Include="..\src\middleware\encoding\bit_writer.cpp" />
     <ClCompile Include="..\src\state\activity\transactions\activity_session_release.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

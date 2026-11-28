@@ -14,6 +14,7 @@
 #include "middleware/bap/frame.h"
 #include "server/bap/activity_retirement_test_support.h"
 #include "server/bap/local_identity_snapshot.h"
+#include "server/bap/paired_world_membership.h"
 #include "server/bap/runtime.h"
 #include "server/gameplay/group/group_host_sessions.h"
 #include "server/gameplay/resolution/address_resolution_host.h"
@@ -34,6 +35,20 @@ namespace dawn::server::bap::encrypted {
 bool consume(Session&, Scratch&, const middleware::bap::OuterFrame&, std::span<std::byte>, std::size_t&) noexcept { return false; }
 bool consume_deferred(Session&, Scratch&, std::span<std::byte>, std::size_t&, bool&) noexcept { return false; }
 }
+namespace roster = dawn::core::multiplayer::world_roster;
+namespace {
+roster::bap::MembershipSnapshot fixtureBase{};
+dawn::state::activity::HostRegionKey fixtureBaseRegion{};
+roster::Peer fixturePeer{};
+}
+namespace dawn::server::bap::encrypted::push::activity {
+bool build_paired_world_base(state::activity::HostRegionKey region, std::int32_t reportedRegion,
+                             roster::bap::MembershipSnapshot& wire) noexcept {
+    if (region != fixtureBaseRegion || reportedRegion != fixtureBase.citizen.regionIndex) return false;
+    wire = fixtureBase;
+    return true;
+}
+}
 namespace dawn::state::matchmaking { bool release_context(ContextHandle) noexcept { return true; } }
 namespace dawn::server::gameplay::resolution {
 namespace {
@@ -42,6 +57,10 @@ std::size_t observedCount{};
 AuthenticatedRoute fixtureRoute{};
 }
 void release_owner(state::activity::AuthenticationKey) noexcept {}
+bool validate_peer_address(PeerAddressHandle handle, std::span<const std::byte> bytes) noexcept {
+    return handle && handle == fixturePeer.registeredAddress && bytes.size() == fixturePeer.human.address.size()
+        && std::equal(bytes.begin(), bytes.end(), fixturePeer.human.address.begin());
+}
 bool lookup_unique_authenticated_route(std::span<const state::activity::AuthenticationKey> owners,
     AuthenticatedRoute& output) noexcept {
     observedCount = owners.size();
@@ -248,6 +267,67 @@ void anchor_selection() {
     bap::shutdown(); fixture::reset_storage();
 }
 
+void paired_membership(const Snapshot& creator, resolution::AuthenticatedRoute control) {
+    fixtureBase = {};
+    fixtureBaseRegion = creator.hostRegion;
+    fixtureBase.identity.memberKey = creator.memberKey;
+    fixtureBase.citizen.present = true;
+    fixtureBase.citizen.memberKey = 9;
+    fixtureBase.citizen.ambassadorSlot = 1;
+    fixtureBase.citizen.regionIndex = creator.reportedRegion;
+    check(roster::bap::select_active_region(fixtureBase, creator.reportedRegion), "creator region in base");
+    fixturePeer = {};
+    fixturePeer.human.identity = {11, -1, -1, 17, 12, 13, 0};
+    fixturePeer.human.present = true;
+    dawn::middleware::gameplay::descriptor::write_net_addr(0x7F000010U, 30976, fixturePeer.human.address);
+    fixturePeer.registeredAddress = {control.handle.owner, 60};
+    fixturePeer.deadline = GetTickCount64() + 30000U;
+    fixturePeer.grantGeneration = 28;
+    roster::SlotHandle slot{};
+    auto stale = control;
+    ++stale.handle.generation;
+    check(!bap::stage_paired_world_member(creator, stale, fixturePeer, slot) && !slot, "stale control cannot add");
+    check(bap::stage_paired_world_member(creator, control, fixturePeer, slot) && slot.nativeSlot == 2,
+          "accepted current route stages one remote human");
+    check(fixture::with_session_locked(2, [](bap::Session& session) noexcept {
+        auto wire = fixtureBase;
+        check(bap::paired_world_membership_due_locked(session, GetTickCount64()), "addition owes a fresh revision");
+        check(bap::project_paired_world_members_locked(session, fixtureBaseRegion, wire)
+            && wire.remoteHumanCount == 1 && wire.remoteHumans[0].identity.memberKey == 11,
+            "exact creator projection carries peer identity");
+        auto unrelated = fixtureBase;
+        auto oldRegion = fixtureBaseRegion;
+        ++oldRegion.generation.value;
+        check(bap::project_paired_world_members_locked(session, oldRegion, unrelated)
+            && unrelated.remoteHumanCount == 0, "another region sees no peer");
+        check(bap::paired_world_membership_due_locked(session, GetTickCount64()), "staging alone cannot settle debt");
+        check(bap::paired_world_frame_current_locked(session, 4) && !bap::paired_world_frame_current_locked(session, 8),
+            "precommit requires the exact projected native slots");
+        bap::settle_paired_world_membership_locked(session, 0);
+        check(bap::paired_world_membership_due_locked(session, GetTickCount64()), "unpublished rows keep revision debt");
+        bap::settle_paired_world_membership_locked(session, 4);
+        return !bap::paired_world_membership_due_locked(session, GetTickCount64());
+    }), "publication settles the addition");
+    check(bap::renew_paired_world_member(creator.binding, slot, GetTickCount64() + 40000U), "exact live lease renews");
+    check(!bap::renew_paired_world_member(creator.binding, slot, GetTickCount64()), "expired deadline refused");
+    check(bap::retire_paired_world_member(creator.binding, slot), "exact slot retires");
+    check(!bap::renew_paired_world_member(creator.binding, slot, GetTickCount64() + 40000U), "retired lease stays retired");
+    check(fixture::with_session_locked(2, [](bap::Session& session) noexcept {
+        auto wire = fixtureBase;
+        check(bap::paired_world_membership_due_locked(session, GetTickCount64()), "departure owes a revision");
+        check(bap::project_paired_world_members_locked(session, fixtureBaseRegion, wire)
+            && roster::bap::member_mask(wire) == 3U, "departure clears peer mask and retains local/control slots");
+        check(!bap::paired_world_frame_current_locked(session, 4), "earlier frame is stale after departure");
+        bap::settle_paired_world_membership_locked(session, 0);
+        return true;
+    }), "departure can commit");
+    ++fixturePeer.grantGeneration;
+    check(bap::stage_paired_world_member(creator, control, fixturePeer, slot) && slot.nativeSlot == 3,
+          "a rejoin allocates a fresh native slot");
+    fixturePeer.registeredAddress = {};
+    check(!bap::renew_paired_world_member(creator.binding, slot, GetTickCount64() + 40000U), "revoked route cannot renew");
+}
+
 void creator_control_route() {
     using Event = dawn::client::network::BapEvent;
     install_state();
@@ -268,6 +348,9 @@ void creator_control_route() {
         && route.handle.generation == 17 && resolution::observedCount == 2
         && resolution::observedOwners[0] == primary && resolution::observedOwners[1] == creator.authentication,
         "creator and separate verified primary channel retain their exact connection epochs");
+    Snapshot creatorSnapshot{};
+    check(bap::snapshot_creator_activity(creator, creatorSnapshot), "current creator for remote membership");
+    paired_membership(creatorSnapshot, route);
 
     resolution::fixtureRoute.handle.owner = other;
     check(!bap::snapshot_creator_control_route(creator, route) && !route.handle,

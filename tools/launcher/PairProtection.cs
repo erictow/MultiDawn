@@ -9,8 +9,8 @@ namespace MultiDawn.Launcher
     // Pair codes are bearer secrets. This protects the connection, not a disclosed code.
     internal sealed class PairProtection : IDisposable
     {
-        internal const int MaximumPlaintext = 1032; // "CONTROL " plus the existing 1024-byte limit.
-        internal const int MaximumWireLength = 1473;
+        internal const int MaximumPlaintext = 2200; // GAME1 with ticket, two epochs, nonce, sequence and 1500 encoded bytes.
+        internal const int MaximumWireLength = 10 + ((25 + (MaximumPlaintext / 16 + 1) * 16 + 32) * 4 + 2) / 3;
         private const string Prefix = "MD3 FRAME ";
         private const int HeaderLength = 25; // version, uint64 sequence, 16-byte random IV.
         private const int TagLength = 32;

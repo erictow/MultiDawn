@@ -202,6 +202,7 @@
     <ClCompile Include="src\core\runtime\core_runtime.cpp" />
     <ClCompile Include="src\core\multiplayer\companion.cpp" />
     <ClCompile Include="src\core\multiplayer\activity_binding.cpp" />
+    <ClCompile Include="src\core\multiplayer\paired_tower.cpp" />
     <ClCompile Include="src\steam\ui\social_panel.cpp" />
     <ClCompile Include="src\core\runtime\host_environment.cpp" />
     <ClCompile Include="src\core\ui\modules\ui_module_descriptor.cpp" />
@@ -950,6 +951,8 @@
     <ClInclude Include="src\core\runtime\core_runtime.h" />
     <ClInclude Include="src\core\multiplayer\companion.h" />
     <ClInclude Include="src\core\multiplayer\activity_binding.h" />
+    <ClInclude Include="src\core\multiplayer\paired_tower.h" />
+    <ClInclude Include="src\core\multiplayer\tower_player_publication.h" />
     <ClInclude Include="src\core\multiplayer\identity_activity_correlation.h" />
     <ClInclude Include="src\core\multiplayer\fireteam_limits.h" />
     <ClInclude Include="src\core\multiplayer\world_roster_projection.h" />
@@ -1323,6 +1326,7 @@
     <ClInclude Include="src\middleware\bap\activity_message\replicate_membership.h" />
     <ClInclude Include="src\middleware\bap\activity_message\membership_consumer_contract.h" />
     <ClInclude Include="src\server\bap\local_identity_snapshot.h" />
+    <ClInclude Include="src\server\bap\paired_world_membership.h" />
     <ClInclude Include="src\middleware\bap\activity_message\activity_message_notification_encoder.h" />
     <ClInclude Include="src\middleware\bap\activity_message\activity_join_result_encoder.h" />
     <ClInclude Include="src\middleware\bap\activity_message\activity_entity_slot_request_parser.h" />

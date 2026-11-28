@@ -1,6 +1,8 @@
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace dawn::core::multiplayer {
@@ -76,5 +78,25 @@ struct WorldProbeEvent {
                                       const WorldDestination& destination, WorldProbeToken& output) noexcept;
 /** Responds once to a copied request for the guest's still-current accepted invite. */
 [[nodiscard]] bool respond_world_probe(const WorldProbeEvent& request, bool ready) noexcept;
+
+enum class WorldFrameKind : std::uint8_t { publication, datagram };
+inline constexpr std::size_t kWorldFrameMaxBytes = 1500;
+
+struct WorldFrame {
+    WorldFrameKind kind{};
+    std::array<std::uint8_t, kWorldFrameMaxBytes> bytes{};
+    std::size_t size{};
+};
+
+/** Arm the exact verified world observation, after local gameplay state was rechecked. */
+[[nodiscard]] bool open_world_handoff(const WorldProbeEvent& event) noexcept;
+/** True while this scope is awaiting its partner or both sides have opened it. */
+[[nodiscard]] bool world_handoff_current(const WorldProbeToken& token) noexcept;
+/** Sends once both sides have opened the scope. A failed send never consumes a sequence. */
+[[nodiscard]] bool send_world_frame(const WorldProbeToken& token, WorldFrameKind kind,
+                                    std::span<const std::uint8_t> bytes) noexcept;
+/** Takes the oldest scoped frame. Clear or release the consumer's route when the scope closes. */
+[[nodiscard]] bool take_world_frame(const WorldProbeToken& token, WorldFrame& frame) noexcept;
+void close_world_handoff(const WorldProbeToken& token) noexcept;
 
 } // namespace dawn::core::multiplayer

@@ -1,9 +1,9 @@
 # Additional-human BAP membership encoding
 
 The type-12 BAP membership encoder can now represent the local human, a
-non-player control host and up to five additional humans. This is an offline
-codec capability. Normal runtime callers still supply no additional humans;
-no remote Guardian, activity handoff or gameplay relay is activated.
+non-player control host and up to five additional humans. The two-PC Tower test
+can supply one additional human after both game runtimes open the accepted
+invitation. The larger layouts are covered by codec tests.
 
 The [build-86657 schema recovery](native-membership-consumer-86657.md) establishes
 the dispatcher, nested field types and native connection-selection conditions.
@@ -90,12 +90,10 @@ goldens captured before the change preserve the existing solo/control output.
 `membership_consumer_contract_tests` independently covers the recovered skip,
 role and signed-byte rules. Both projects compile with warnings as errors.
 
-Before this codec receives live additional-human input, the runtime must obtain
-the actual guest publication over a protected channel, validate its current
-activity grant and identity provenance, assign a stable slot generation, install
-the exact registered human route and retire both on revocation. It must also
-supply any required native player properties and connection data. These inputs
-are not exposed through ordinary social commands. See the
+The Tower runtime takes the peer publication from the invite-scoped game
+channel. It assigns a slot, registers the recipient-local address and retires
+both on revocation. Live testing will determine which additional native player
+properties and connection fields the game needs. See the
 [local-profile activity handoff](LOCAL-PROFILE-ACTIVITY-HANDOFF.md) and
 [explicit route contract](EXPLICIT-NATIVE-ROUTES.md).
 

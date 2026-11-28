@@ -9,6 +9,7 @@
 namespace dawn::core::multiplayer::protocol {
 
 inline constexpr std::size_t kMaximumMessage = 1024;
+inline constexpr std::size_t kMaximumGameMessage = 2112;
 inline constexpr std::uint32_t kVersion = 1;
 inline constexpr std::uint32_t kIntentVersion = 2;
 /** Explicit local-pipe opt-in; does not change SOCIAL2 or enable game admission. */
@@ -23,9 +24,13 @@ inline constexpr std::uint32_t kPreflightVersion = 3;
     return true;
 }
 
-/** A bounded local IPC message. No game packet or account data crosses this channel. */
+/** Only the explicit game data messages use the larger frame allowance. */
+[[nodiscard]] inline bool game_data(std::string_view text) noexcept {
+    return text.starts_with("GAME1_P ") || text.starts_with("GAME1_D ");
+}
+
 struct Message {
-    std::array<char, kMaximumMessage + 1> bytes{};
+    std::array<char, kMaximumGameMessage + 1> bytes{};
     std::size_t size{};
     [[nodiscard]] std::string_view view() const noexcept { return {bytes.data(), size}; }
 };
@@ -67,15 +72,64 @@ struct Message {
 }
 
 [[nodiscard]] inline bool append(Message& message, std::string_view text) noexcept {
-    if (text.size() > kMaximumMessage - message.size) return false;
+    if (message.size > kMaximumMessage || text.size() > kMaximumMessage - message.size) return false;
     for (const char value : text) message.bytes[message.size++] = value;
     message.bytes[message.size] = '\0';
     return true;
 }
 
+/** Binary payloads use canonical RFC 4648 base64, including padding. */
+[[nodiscard]] inline bool append_game_payload(Message& message, std::span<const std::uint8_t> bytes) noexcept {
+    if (!game_data(message.view()) || message.size > kMaximumGameMessage || bytes.empty()
+        || bytes.size() > 1500 || ((bytes.size() + 2) / 3) * 4 > kMaximumGameMessage - message.size) return false;
+    constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (std::size_t i = 0; i < bytes.size(); i += 3) {
+        const unsigned first = bytes[i];
+        const unsigned second = i + 1 < bytes.size() ? bytes[i + 1] : 0U;
+        const unsigned third = i + 2 < bytes.size() ? bytes[i + 2] : 0U;
+        message.bytes[message.size++] = alphabet[first >> 2];
+        message.bytes[message.size++] = alphabet[((first & 3) << 4) | (second >> 4)];
+        message.bytes[message.size++] = i + 1 < bytes.size() ? alphabet[((second & 15) << 2) | (third >> 6)] : '=';
+        message.bytes[message.size++] = i + 2 < bytes.size() ? alphabet[third & 63] : '=';
+    }
+    message.bytes[message.size] = '\0';
+    return true;
+}
+
+[[nodiscard]] inline unsigned base64_digit(char ch) noexcept {
+    if (ch >= 'A' && ch <= 'Z') return static_cast<unsigned>(ch - 'A');
+    if (ch >= 'a' && ch <= 'z') return static_cast<unsigned>(ch - 'a') + 26U;
+    if (ch >= '0' && ch <= '9') return static_cast<unsigned>(ch - '0') + 52U;
+    return ch == '+' ? 62U : ch == '/' ? 63U : 64U;
+}
+
+[[nodiscard]] inline bool decode_game_payload(std::string_view text, std::span<std::uint8_t> output,
+                                              std::size_t& size) noexcept {
+    size = 0;
+    if (text.empty() || text.size() % 4 != 0 || text.size() > 2000) return false;
+    const std::size_t padding = text.ends_with("==") ? 2U : text.ends_with("=") ? 1U : 0U;
+    const std::size_t length = (text.size() / 4) * 3 - padding;
+    if (length > output.size()) return false;
+    std::size_t index = 0;
+    for (std::size_t i = 0; i < text.size(); i += 4) {
+        const bool last = i + 4 == text.size();
+        const unsigned a = base64_digit(text[i]);
+        const unsigned b = base64_digit(text[i + 1]);
+        const unsigned c = last && padding == 2 ? 0 : base64_digit(text[i + 2]);
+        const unsigned d = last && padding != 0 ? 0 : base64_digit(text[i + 3]);
+        if ((a | b | c | d) >= 64 || (last && padding == 2 && (b & 15) != 0)
+            || (last && padding == 1 && (c & 3) != 0)) return false;
+        output[index++] = static_cast<std::uint8_t>((a << 2) | (b >> 4));
+        if (index < length) output[index++] = static_cast<std::uint8_t>((b << 4) | (c >> 2));
+        if (index < length) output[index++] = static_cast<std::uint8_t>((c << 6) | d);
+    }
+    size = length;
+    return true;
+}
+
 [[nodiscard]] inline bool append_hex(Message& message, std::string_view text) noexcept {
     if (text.empty()) return append(message, "-");
-    if (text.size() > (kMaximumMessage - message.size) / 2) return false;
+    if (message.size > kMaximumMessage || text.size() > (kMaximumMessage - message.size) / 2) return false;
     constexpr char digits[] = "0123456789ABCDEF";
     for (const char value : text) {
         const auto byte = static_cast<unsigned char>(value);
@@ -94,7 +148,7 @@ struct Fields {
 
 [[nodiscard]] inline bool split(std::string_view text, Fields& result) noexcept {
     result = {};
-    if (text.empty() || text.size() > kMaximumMessage) return false;
+    if (text.empty() || text.size() > (game_data(text) ? kMaximumGameMessage : kMaximumMessage)) return false;
     while (!text.empty()) {
         if (result.count == result.values.size()) return false;
         const std::size_t end = text.find(' ');

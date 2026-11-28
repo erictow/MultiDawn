@@ -7,6 +7,7 @@
 
 #include "../../server/transport/process_socket.h"
 #include "companion.h"
+#include "paired_tower.h"
 #include "../logging/log.h"
 #include "../../client/hooks/bootflow/native_identity_observation.h"
 #include "../../server/bap/local_identity_snapshot.h"
@@ -160,7 +161,7 @@ struct LocalPlayerSource {
     return PlayerSourceResult::observed;
 }
 
-void trace_local_player_source(const char* stage, const WorldObservation& world) noexcept {
+void start_world_handoff(const char* stage, const WorldObservation& world, const WorldProbeEvent& event) noexcept {
     LocalPlayerSource player{};
     const auto result = read_local_player_source(world, player);
     const char* label = "changed_during_capture";
@@ -171,7 +172,7 @@ void trace_local_player_source(const char* stage, const WorldObservation& world)
     case PlayerSourceResult::noResolvedConnect: label = "no_resolved_connect"; break;
     case PlayerSourceResult::changed: break;
     }
-    // Report readiness and wire shape only. Raw receipts and addresses stay in this process.
+    // Report readiness and wire shape only. The connect address stays in this process.
     const bool observed = result == PlayerSourceResult::observed;
     const int method = observed ? std::to_integer<int>(player.connect.remoteAddress.back()) : -1;
     std::array<char, 152> line{};
@@ -182,6 +183,14 @@ void trace_local_player_source(const char* stage, const WorldObservation& world)
         observed && player.identity.publication.region.hasSynchronizationToken ? 1U : 0U);
     if (size > 0 && static_cast<std::size_t>(size) < line.size())
         log::write(log::Channel::core, log::Level::info, {line.data(), static_cast<std::size_t>(size)});
+    if (observed && world.creator.destination.activityIndex == 20) {
+        const auto& package = world.creator.destination;
+        constexpr std::string_view tower = "city_tower_social_d2";
+        if (package.packageNameLength == tower.size()
+            && std::equal(tower.begin(), tower.end(), package.packageName.begin())) {
+            paired_tower::begin(event, world, {player.identity.publication.receipt.raw, player.identity.publication.region});
+        }
+    }
 }
 
 [[nodiscard]] WorldDestination destination_of(const server::bap::CreatorActivitySnapshot& creator) noexcept {
@@ -426,7 +435,7 @@ void service_world_probe(const WorldProbeEvent& event) noexcept {
             : !matching ? "different_destination" : ready ? "observed" : "changed_during_capture";
         if (respond_world_probe(event, ready)) {
             report_world_probe("guest", reason);
-            if (ready) trace_local_player_source("guest", guest);
+            if (ready) start_world_handoff("guest", guest, event);
         }
         return;
     }
@@ -446,7 +455,7 @@ void service_world_probe(const WorldProbeEvent& event) noexcept {
     if (!current) report_world_probe("host", "world_changed");
     else if (event.kind == WorldProbeKind::ready) {
         report_world_probe("host", "both_worlds_observed");
-        trace_local_player_source("host", host);
+        start_world_handoff("host", host, event);
     } else report_world_probe("host", "guest_unavailable");
 }
 

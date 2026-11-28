@@ -64,6 +64,28 @@ public:
     Projection(const Projection&) = delete;
     Projection& operator=(const Projection&) = delete;
 
+    [[nodiscard]] Recipient recipient() const noexcept { return recipient_; }
+
+    [[nodiscard]] bool active() const noexcept {
+        return std::any_of(rows_.begin(), rows_.end(), [](const Row& row) { return row.active; });
+    }
+
+    [[nodiscard]] std::uint32_t active_slot_mask() const noexcept {
+        std::uint32_t mask{};
+        for (const auto& row : rows_) {
+            if (row.active) mask |= 1U << row.handle.nativeSlot;
+        }
+        return mask;
+    }
+
+    /** Move an idle allocator without ever reusing a possibly retained native slot. */
+    [[nodiscard]] bool continue_table(Recipient current) noexcept {
+        if (!current || !recipient_ || current.tableGeneration != recipient_.tableGeneration || active())
+            return false;
+        recipient_ = current;
+        return true;
+    }
+
     [[nodiscard]] bool open(Recipient current) noexcept {
         if (!current) return false;
         if (current == recipient_) return true;
@@ -88,8 +110,9 @@ public:
 
         for (std::size_t index = 0; index < extent_; ++index) {
             const auto& row = rows_[index];
-            if (row.memberKey == peer.human.identity.memberKey || row.grantGeneration == peer.grantGeneration
-                || (row.active && row.peer.registeredAddress == peer.registeredAddress)) return false;
+            if (row.grantGeneration == peer.grantGeneration || (row.active
+                && (row.peer.human.identity.memberKey == peer.human.identity.memberKey
+                    || row.peer.registeredAddress == peer.registeredAddress))) return false;
         }
         bap::MembershipSnapshot candidate{};
         if (!project(current, base, now, checkAddress, candidate)) return false;
@@ -98,7 +121,7 @@ public:
         if (!bap::valid(candidate) || !checkAddress(peer.registeredAddress, peer.human.address)) return false;
 
         const SlotHandle handle{++nextGeneration_, static_cast<std::uint8_t>(bap::kFirstRemoteHumanSlot + extent_)};
-        rows_[extent_++] = {peer, handle, peer.human.identity.memberKey, peer.grantGeneration, true};
+        rows_[extent_++] = {peer, handle, peer.grantGeneration, true};
         added = handle;
         return true;
     }
@@ -144,11 +167,37 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool renew(Recipient owner, SlotHandle handle, std::uint64_t now, std::uint64_t deadline,
+                             CheckAddress checkAddress) noexcept {
+        if (owner != recipient_ || !handle || handle.nativeSlot < bap::kFirstRemoteHumanSlot
+            || deadline <= now || checkAddress == nullptr) return false;
+        const auto index = handle.nativeSlot - bap::kFirstRemoteHumanSlot;
+        if (index >= extent_) return false;
+        auto& row = rows_[index];
+        if (!row.active || row.handle != handle || row.peer.deadline <= now
+            || !checkAddress(row.peer.registeredAddress, row.peer.human.address)) return false;
+        row.peer.deadline = deadline;
+        return true;
+    }
+
+    /** Drops expired/unroutable rows before encoding. Retirement preserves each slot's high-water mark. */
+    [[nodiscard]] bool prune(std::uint64_t now, CheckAddress checkAddress, bool retireAll = false) noexcept {
+        bool changed = false;
+        for (auto& row : rows_) {
+            if (!row.active || (!retireAll && row.peer.deadline > now && checkAddress != nullptr
+                && checkAddress(row.peer.registeredAddress, row.peer.human.address))) continue;
+            row.peer = {};
+            row.active = false;
+            changed = true;
+        }
+        return changed;
+    }
+
 private:
     struct Row final {
         Peer peer{};
         SlotHandle handle{};
-        std::uint64_t memberKey{}, grantGeneration{};
+        std::uint64_t grantGeneration{};
         bool active{};
     };
 

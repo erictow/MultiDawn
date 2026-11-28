@@ -124,8 +124,8 @@ The explicit developer-only
 [two-PC native preflight](../../docs/TWO-PC-NATIVE-PREFLIGHT.md) can now launch
 real isolated game clients attached to their paired launchers. It requires the
 test kit's exact runtime hash and isolated-install marker. Ordinary multiplayer
-Play remains disabled; this path tests native presence and invitation intent,
-not shared activities or remote Guardian movement.
+Play remains disabled. The native test supports presence, invitations, Tower
+readiness and a two-way connection for native player publications and datagrams.
 
 This source branch adds bounded social control messages to an authenticated
 pair. An optional named pipe connects a newly built native runtime to its local
@@ -134,12 +134,17 @@ the runtime verifies the launcher PID and a per-bridge nonce before publishing
 the paired identity. The launcher checks invitation sender and recipient IDs,
 and distinguishes a connected launcher from a connected native game consumer.
 
-The native companion does not forward account or gameplay packets. Its supplied
-environment uses `DAWN_SESSION_MODE=solo`; it does not assert that a shared native
-world exists. The current installed Dawn 1.7.2 binary has no companion support.
-Normal UI Play therefore remains solo, and MP Play remains unavailable while
-the gameplay path is incomplete. Native source and C# pipe tests are separate
-from an in-game friend-roster or party-invitation test.
+Each PC runs its own profile service with `DAWN_SESSION_MODE=solo`. In the
+matching test kit, both games can request a `GAME1` connection after an accepted
+invitation and matching Tower observations. The launcher opens it when both
+games request the same ticket and nonce. A dedicated message type on the
+encrypted pair carries whole native datagrams or player publications of up to
+1,500 bytes in each direction. An opened game connection can outlast the
+60-second invitation. Closing the connection, replacing the invite, changing
+runtime or disconnecting the pair retires the route.
+
+The launcher displays when both games open the connection. In-game verification
+requires each Guardian to see the other move in the same Tower.
 
 After building the standalone `Dawn/unit/companion_bridge_harness.vcxproj`, test
 the actual C++ companion across two disposable native workers:

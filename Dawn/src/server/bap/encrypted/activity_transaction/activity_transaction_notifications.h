@@ -37,6 +37,7 @@ struct NotificationStaging final {
     gameplay::group::HostActivityLineageLease boundLineageLease{};
     NotificationStageResult result{NotificationStageResult::failed};
     bool regionBundle{};
+    std::uint32_t pairedMemberMask{};
 };
 
 /**

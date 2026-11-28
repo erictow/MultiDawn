@@ -13,12 +13,13 @@ namespace MultiDawn.Launcher
         private static async Task<string> RunAsync(string harness)
         {
             if (!File.Exists(harness)) throw new FileNotFoundException("Build the native companion_bridge_harness project first.", harness);
-            return await RunVersionAsync(harness, 3, worldProbe: true).ConfigureAwait(false)
+            return await RunVersionAsync(harness, 3, worldProbe: true, gameHandoff: true).ConfigureAwait(false)
+                + await RunVersionAsync(harness, 3, worldProbe: true).ConfigureAwait(false)
                 + await RunVersionAsync(harness, 3).ConfigureAwait(false)
                 + await RunVersionAsync(harness, 2).ConfigureAwait(false)
                 + await RunVersionAsync(harness, 1).ConfigureAwait(false);
         }
-        private static async Task<string> RunVersionAsync(string harness, int protocol, bool worldProbe = false)
+        private static async Task<string> RunVersionAsync(string harness, int protocol, bool worldProbe = false, bool gameHandoff = false)
         {
             using (PairSession host = new PairSession())
             using (PairSession guest = new PairSession())
@@ -34,8 +35,8 @@ namespace MultiDawn.Launcher
                     Process first = null, second = null;
                     try
                     {
-                        first = Start(harness, "side-a", firstBridge, protocol, worldProbe);
-                        second = Start(harness, "side-b", secondBridge, protocol, worldProbe);
+                        first = Start(harness, "side-a", firstBridge, protocol, worldProbe, gameHandoff);
+                        second = Start(harness, "side-b", secondBridge, protocol, worldProbe, gameHandoff);
                         Task<string> firstOut = first.StandardOutput.ReadToEndAsync(), firstError = first.StandardError.ReadToEndAsync();
                         Task<string> secondOut = second.StandardOutput.ReadToEndAsync(), secondError = second.StandardError.ReadToEndAsync();
                         bool[] completed = await Task.WhenAll(Task.Run(delegate { return first.WaitForExit(25000); }), Task.Run(delegate { return second.WaitForExit(25000); })).ConfigureAwait(false);
@@ -49,7 +50,9 @@ namespace MultiDawn.Launcher
                             await Task.Delay(25).ConfigureAwait(false);
                         if (!Clean(firstBridge, secondBridge)) throw new IOException("Native exit did not retire both runtime epochs and invitation contexts.");
                         if (!host.IsPaired || !guest.IsPaired) throw new IOException("Native worker exit incorrectly terminated launcher pairing.");
-                        string summary = worldProbe
+                        string summary = gameHandoff
+                            ? "PASS: both native workers exchanged publications and intact 1500-byte datagrams, then closed their scoped gameplay channel."
+                            : worldProbe
                             ? "PASS: the host's native world probe reached the guest and returned through both launchers."
                             : "PASS: actual C++ companion framing, nonce authentication, identity publication, bidirectional invitations, and native exit cleanup."
                                 + (protocol == 3 ? " Current accepted-invitation preflight was observed after intent consumption."
@@ -69,7 +72,7 @@ namespace MultiDawn.Launcher
                 && !first.AcceptedIntentForTest && !second.AcceptedIntentForTest
                 && first.IncomingTicketForTest.Length == 0 && second.IncomingTicketForTest.Length == 0;
         }
-        private static Process Start(string harness, string side, RuntimeBridge bridge, int protocol, bool worldProbe)
+        private static Process Start(string harness, string side, RuntimeBridge bridge, int protocol, bool worldProbe, bool gameHandoff)
         {
             ProcessStartInfo start = new ProcessStartInfo(harness, side);
             start.WorkingDirectory = Path.GetDirectoryName(harness);
@@ -80,6 +83,8 @@ namespace MultiDawn.Launcher
             start.EnvironmentVariables["DAWN_COMPANION_PROTOCOL"] = protocol.ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (worldProbe) start.EnvironmentVariables["DAWN_COMPANION_WORLD_PROBE"] = "1";
             else start.EnvironmentVariables.Remove("DAWN_COMPANION_WORLD_PROBE");
+            if (gameHandoff) start.EnvironmentVariables["DAWN_COMPANION_GAME_HANDOFF"] = "1";
+            else start.EnvironmentVariables.Remove("DAWN_COMPANION_GAME_HANDOFF");
             Process process = Process.Start(start);
             if (process == null) throw new IOException("Native companion test worker did not start.");
             return process;

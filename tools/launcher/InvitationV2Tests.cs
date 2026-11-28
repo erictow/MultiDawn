@@ -19,7 +19,7 @@ namespace MultiDawn.Launcher
         private static string Ticket(int value) { return value.ToString("X32", CultureInfo.InvariantCulture); }
         private static void Check(bool condition, string label)
         { report.AppendLine((condition ? "PASS: " : "FAIL: ") + label); if (!condition) throw new IOException("Invitation v2 test failed: " + label); }
-        internal static string Run() { report.Clear(); Ledger(); NetworkAsync().GetAwaiter().GetResult(); PreflightAsync().GetAwaiter().GetResult(); PreflightCompatibilityAsync().GetAwaiter().GetResult(); WorldProbeAsync().GetAwaiter().GetResult(); LegacyAsync().GetAwaiter().GetResult(); NoDowngradeAsync().GetAwaiter().GetResult(); return report.ToString(); }
+        internal static string Run() { report.Clear(); Ledger(); NetworkAsync().GetAwaiter().GetResult(); PreflightAsync().GetAwaiter().GetResult(); PreflightCompatibilityAsync().GetAwaiter().GetResult(); WorldProbeAsync().GetAwaiter().GetResult(); GameSessionAsync().GetAwaiter().GetResult(); LegacyAsync().GetAwaiter().GetResult(); NoDowngradeAsync().GetAwaiter().GetResult(); return report.ToString(); }
 
         private static void Ledger()
         {
@@ -435,6 +435,74 @@ namespace MultiDawn.Launcher
             await bob.SendAsync("ACCEPT " + Number(Alice) + " " + ticket).ConfigureAwait(false);
             await alice.WaitAsync("ACCEPTED " + Number(Bob) + " " + ticket + " ", 0).ConfigureAwait(false);
             return ticket;
+        }
+
+        private static async Task GameSessionAsync()
+        {
+            using (Fixture test = new Fixture()) {
+                await test.StartAsync().ConfigureAwait(false);
+                using (FakeNative alice = await FakeNative.OpenAsync(test.A, 3, Alice, Bob).ConfigureAwait(false))
+                using (FakeNative bob = await FakeNative.OpenAsync(test.B, 3, Bob, Alice).ConfigureAwait(false)) {
+                    await test.ReadyAsync().ConfigureAwait(false);
+                    await alice.SendAsync("WORLD1_CAP").ConfigureAwait(false);
+                    await bob.SendAsync("WORLD1_CAP").ConfigureAwait(false);
+                    await alice.SendAsync("GAME1_CAP").ConfigureAwait(false);
+                    await bob.SendAsync("GAME1_CAP").ConfigureAwait(false);
+                    await UntilAsync(delegate { return test.A.PeerSupportsGameForTest && test.B.PeerSupportsGameForTest; },
+                        "Both current native runtime epochs negotiated game payload support").ConfigureAwait(false);
+                    string ticket = await AcceptWorldInviteAsync(alice, bob, 0).ConfigureAwait(false);
+                    string nonce = Ticket(998), scope = ticket + " " + nonce;
+                    string peerScope = ticket + " " + test.A.NativeEpochForTest + " " + test.B.NativeEpochForTest + " " + nonce;
+                    await alice.SendAsync("GAME1_OPEN " + scope).ConfigureAwait(false);
+                    await bob.SendAsync("GAME1_OPEN " + scope).ConfigureAwait(false);
+                    await alice.SendAsync("WORLD1_PROBE " + scope + " " + RuntimeBridge.Hex("city_tower_social_d2") + " 20 56").ConfigureAwait(false);
+                    await bob.WaitAsync("WORLD1_PROBE " + scope, 0).ConfigureAwait(false);
+                    await bob.SendAsync("WORLD1_READY " + scope).ConfigureAwait(false);
+                    await alice.WaitAsync("WORLD1_READY " + scope, 0).ConfigureAwait(false);
+                    await bob.SendAsync("GAME1_OPEN " + scope).ConfigureAwait(false);
+                    await bob.SendAsync("GAME1_D " + scope + " 1 AQ==").ConfigureAwait(false);
+                    // A regular social control is never a game frame even with a forged verb and live ticket.
+                    await test.ProcessAsync(true, "GAME1 D " + peerScope + " 1 AQ==").ConfigureAwait(false);
+                    Check(alice.Count("GAME1_D ") == 0 && alice.Count("GAME1_OPEN ") == 0 && bob.Count("GAME1_OPEN ") == 0,
+                        "A pending invite, early pipe opens, a unilateral game open and a social control cannot pass game traffic");
+                    await alice.SendAsync("GAME1_OPEN " + scope).ConfigureAwait(false);
+                    await alice.WaitAsync("GAME1_OPEN " + scope, 0).ConfigureAwait(false);
+                    await bob.WaitAsync("GAME1_OPEN " + scope, 0).ConfigureAwait(false);
+                    await bob.SendAsync("GAME1_P " + scope + " 1 AAEC/w==").ConfigureAwait(false);
+                    Check(await alice.WaitAsync("GAME1_P " + scope, 0).ConfigureAwait(false) == "GAME1_P " + scope + " 1 AAEC/w==",
+                        "Guest publication arrives losslessly at the host over the game channel");
+                    byte[] bytes = new byte[1500];
+                    for (int i = 0; i < bytes.Length; ++i) bytes[i] = (byte)(i * 37);
+                    string full = Convert.ToBase64String(bytes);
+                    await alice.SendAsync("GAME1_D " + ticket + " " + Ticket(997) + " 1 AA==").ConfigureAwait(false);
+                    await alice.SendAsync("GAME1_D " + scope + " 1 " + full).ConfigureAwait(false);
+                    Check(await bob.WaitAsync("GAME1_D " + scope, 0).ConfigureAwait(false) == "GAME1_D " + scope + " 1 " + full
+                        && bob.Count("GAME1_D ") == 1, "Stale nonce is ignored and a whole 1500 byte datagram reaches the guest");
+                    Interlocked.Exchange(ref test.Now, 60001);
+                    await Task.WhenAll(test.A.ExpireForTest(), test.B.ExpireForTest()).ConfigureAwait(false);
+                    await bob.SendAsync("GAME1_D " + scope + " 2 " + full).ConfigureAwait(false);
+                    string preflight = await alice.PreflightAsync(Ticket(750), Bob, ticket).ConfigureAwait(false);
+                    Check(await alice.WaitAsync("GAME1_D " + scope, 0).ConfigureAwait(false) == "GAME1_D " + scope + " 2 " + full
+                        && preflight == "PREFLIGHT_NO " + Ticket(750),
+                        "Both opened routes keep working past offer expiry while expired invite preflight stays unavailable");
+                    // Bursts exceed the control queue depth. Each received game write applies
+                    // backpressure to TCP and keeps complete datagram and sequence boundaries.
+                    for (int i = 0; i < 40; ++i) {
+                        await Task.WhenAll(alice.SendAsync("GAME1_D " + scope + " " + Number((ulong)i + 2) + " " + full),
+                            bob.SendAsync("GAME1_D " + scope + " " + Number((ulong)i + 3) + " " + full)).ConfigureAwait(false);
+                    }
+                    await Task.WhenAll(alice.WaitAsync("GAME1_D " + scope + " 42 ", 0), bob.WaitAsync("GAME1_D " + scope + " 41 ", 0)).ConfigureAwait(false);
+                    Check(alice.Count("GAME1_D ") == 41 && bob.Count("GAME1_D ") == 41 && test.Host.IsPaired,
+                        "Concurrent bursts preserve all eighty full datagrams and keep the pair alive");
+                    await bob.SendAsync("GAME1_CLOSE " + scope).ConfigureAwait(false);
+                    await alice.WaitAsync("GAME1_CLOSE " + scope, 0).ConfigureAwait(false);
+                    await bob.SendAsync("GAME1_P " + scope + " 43 Ag==").ConfigureAwait(false);
+                    await alice.SendAsync("GAME1_OPEN " + scope).ConfigureAwait(false);
+                    await AcceptWorldInviteAsync(alice, bob, 1).ConfigureAwait(false);
+                    Check(alice.Count("GAME1_P ") == 1 && alice.Count("GAME1_OPEN ") == 1 && bob.Count("GAME1_OPEN ") == 1
+                        && test.Host.IsPaired, "An explicit game close retires both directions while preserving friends and new invitations");
+                }
+            }
         }
 
         private static async Task WorldProbeAsync()

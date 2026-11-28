@@ -4,6 +4,7 @@
 #include "../../../../../state/activity/vanilla/adieu/transit.h"
 #include "../../../../../state/activity/vanilla/homecoming/prologue.h"
 #include "activity_membership_push.h"
+#include "../../../paired_world_membership.h"
 
 #include <Windows.h>
 
@@ -183,13 +184,23 @@ make_wire_snapshot(state::activity::ActivityInstanceKey activity,
 
 } // namespace
 
+bool build_paired_world_base(state::activity::HostRegionKey region, std::int32_t reportedRegion,
+                             message::MembershipSnapshot& output) noexcept {
+    state::activity::membership::PendingMutation mutation{};
+    state::activity::membership::PeriodicRegionRefresh refresh{};
+    return region && state::activity::membership::prepare_periodic_region_refresh(
+        region.activity, reportedRegion, mutation, refresh, false) && !refresh.regionChanged && mutation.hasSnapshot
+        && refresh.inputs.sourceHostRegion == region && make_wire_snapshot(region.activity, mutation, output);
+}
+
 /** Appends one current membership svc9 notification and advances its local nonce. */
-bool append_membership_notification(Scratch& scratch,
+bool append_membership_notification(const Session& session, Scratch& scratch,
                                     const activity_message::ActivityPlan& activity,
                                     std::span<const std::byte, state::kAesKeySize> key,
                                     std::array<std::byte, state::kBapNonceSize>& nonce,
                                     std::span<std::byte> response,
-                                    std::size_t& written) noexcept {
+                                    std::size_t& written, std::uint32_t& pairedMemberMask) noexcept {
+    pairedMemberMask = 0;
     if (written > response.size() || !static_cast<bool>(activity.instanceKey)
         || activity.sessionId != activity.instanceKey.sessionId
         || activity.membershipMutation.instanceKey != activity.instanceKey
@@ -202,7 +213,8 @@ bool append_membership_notification(Scratch& scratch,
     std::size_t messageSize = 0;
     message::MembershipSnapshot snapshot{};
     const bool hasSnapshot =
-        make_wire_snapshot(activity.instanceKey, activity.membershipMutation, snapshot);
+        make_wire_snapshot(activity.instanceKey, activity.membershipMutation, snapshot)
+        && project_paired_world_members_locked(session, activity.membershipMutation.expectedHostRegion, snapshot);
     const bool encoded =
         hasSnapshot
         && message::encode_replicate_membership(snapshot, scratch.responseBody, messageSize)
@@ -216,6 +228,7 @@ bool append_membership_notification(Scratch& scratch,
                                      written);
     SecureZeroMemory(scratch.responseBody.data(), message::encoded_size(snapshot));
     if (encoded) {
+        pairedMemberMask = message::remote_human_slot_mask(snapshot);
         middleware::secure_channel::advance_nonce(nonce);
         std::array<char, core::log::kLineCapacity> line{};
         const int lineSize = std::snprintf(

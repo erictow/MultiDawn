@@ -1,5 +1,6 @@
 #include "../src/core/multiplayer/companion_protocol.h"
 #include "../src/core/multiplayer/companion_invitation_state.h"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,40 @@ void check(bool condition, int line) {
     if (!condition) { std::fprintf(stderr, "FAIL companion protocol line %d\n", line); std::exit(1); }
 }
 #define CHECK(value) check((value), __LINE__)
+
+void game_payload_cases() {
+    using namespace dawn::core::multiplayer;
+    std::array<std::uint8_t, kWorldFrameMaxBytes + 1> input{}, output{};
+    for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i * 7);
+    for (std::size_t length = 1; length <= kWorldFrameMaxBytes; ++length) {
+        wire::Message message;
+        CHECK(wire::append(message, "GAME1_D "));
+        CHECK(wire::append_game_payload(message, std::span(input).first(length)));
+        wire::Fields fields;
+        CHECK(wire::split(message.view(), fields) && fields.count == 2);
+        std::size_t decoded{};
+        CHECK(wire::decode_game_payload(fields.values[1], output, decoded) && decoded == length);
+        CHECK(std::equal(input.begin(), input.begin() + length, output.begin()));
+    }
+    std::size_t size{};
+    CHECK(wire::decode_game_payload("AA==", output, size) && size == 1 && output[0] == 0);
+    CHECK(wire::decode_game_payload("AP8=", output, size) && size == 2 && output[1] == 255);
+    CHECK(wire::decode_game_payload("/+7d", output, size) && size == 3 && output[2] == 221);
+    for (const char* invalid : {"", "AAA", "AB==", "AAB=", "=AAA", "AA=A", "AA==AAAA", "/ /=",
+                                 "AA~A", "A==="}) {
+        CHECK(!wire::decode_game_payload(invalid, output, size) && size == 0);
+    }
+    CHECK(!wire::decode_game_payload("AAAA", std::span(output).first(2), size));
+    CHECK(!wire::decode_game_payload(std::string(2004, 'A'), output, size));
+    wire::Message large{};
+    CHECK(wire::append(large, "GAME1_P "));
+    CHECK(!wire::append_game_payload(large, input) && !wire::append_game_payload(large, {}));
+    CHECK(wire::append_game_payload(large, std::span(input).first(kWorldFrameMaxBytes)));
+    CHECK(!wire::append(large, "xyz") && !wire::append_hex(large, "xyz"));
+    wire::Fields fields;
+    for (const char* prefix : {"INVITE ", "GAME1_OPEN ", "GAME1_DX ", "GAME1_PX "})
+        CHECK(!wire::split(std::string(prefix) + std::string(1500, 'X'), fields));
+}
 
 void preflight_cases() {
     using namespace dawn::core::multiplayer;
@@ -214,5 +249,6 @@ int main() {
     CHECK(intents.runtime("-", 0, changed) && changed && !intents.ready());
     CHECK(!intents.take(1601, intent));
     preflight_cases();
+    game_payload_cases();
     std::printf("PASS: %u companion protocol checks\n", checks);
 }

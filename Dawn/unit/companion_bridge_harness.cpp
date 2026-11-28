@@ -1,5 +1,6 @@
 // Cross-language test worker. Runs the production companion client without a game or save.
 #include <Windows.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -67,6 +68,68 @@ void reset() noexcept {
 }
 }
 
+namespace {
+namespace client = dawn::core::multiplayer;
+
+// Each side sends different bytes through the two real pipes and the authenticated pair.
+struct HandoffTest {
+    static constexpr unsigned payloadFrames = 24;
+    bool host, opened{}, closed{}, valid{true};
+    unsigned sent{}, received{};
+    client::WorldProbeToken token{};
+
+    [[nodiscard]] static client::WorldFrame pattern(bool hostSide, unsigned index) {
+        client::WorldFrame frame{};
+        frame.kind = index > 0 && index < payloadFrames ? client::WorldFrameKind::datagram : client::WorldFrameKind::publication;
+        frame.size = index == 0 ? 16 : index < payloadFrames ? client::kWorldFrameMaxBytes : 1;
+        for (std::size_t i = 0; i < frame.size; ++i)
+            frame.bytes[i] = static_cast<std::uint8_t>(i + (hostSide ? 0 : 113) + index);
+        return frame;
+    }
+    void begin(const client::WorldProbeEvent& event) {
+        auto wrong = event;
+        ++wrong.generation;
+        valid = valid && !client::open_world_handoff(wrong);
+        opened = client::open_world_handoff(event);
+        valid = valid && opened && !client::open_world_handoff(event);
+        token = event.token;
+    }
+    void tick() {
+        if (!opened || closed || !valid) return;
+        client::WorldProbeToken wrong = token;
+        wrong.nonce[0] = wrong.nonce[0] == 'F' ? 'E' : 'F';
+        if (client::world_handoff_current(wrong)) { valid = false; return; }
+        if (client::world_handoff_current(token)) {
+            for (unsigned budget = 0; budget < 6
+                 && (sent < payloadFrames || (sent == payloadFrames && received >= payloadFrames)); ++budget) {
+                const auto outgoing = pattern(host, sent);
+                const auto bytes = std::span(outgoing.bytes).first(outgoing.size);
+                if (client::send_world_frame(wrong, outgoing.kind, bytes)) { valid = false; return; }
+                if (!client::send_world_frame(token, outgoing.kind, bytes)) break;
+                ++sent;
+            }
+            client::WorldFrame frame{};
+            while (client::take_world_frame(token, frame)) {
+                const auto expected = pattern(!host, received);
+                if (received > payloadFrames || frame.kind != expected.kind || frame.size != expected.size
+                    || !std::equal(frame.bytes.begin(), frame.bytes.begin() + frame.size, expected.bytes.begin())) {
+                    valid = false;
+                    return;
+                }
+                ++received;
+            }
+            if (host && sent == payloadFrames + 1 && received == payloadFrames + 1) client::close_world_handoff(token);
+        }
+        if (!client::world_handoff_current(token)) {
+            closed = true;
+            // On guest the host's CLOSE may purge the final ACK before take; the
+            // host sends its ACK only after verifying the guest's large frame.
+            valid = sent == payloadFrames + 1 && received >= (host ? payloadFrames + 1 : payloadFrames);
+        }
+    }
+};
+}
+
 int main(int argc, char** argv) {
     if (argc != 2 || (std::string_view(argv[1]) != "side-a" && std::string_view(argv[1]) != "side-b")) return 2;
     namespace client = dawn::core::multiplayer;
@@ -85,6 +148,9 @@ int main(int argc, char** argv) {
     std::array<wchar_t, 2> configuredWorld{};
     const bool worldProbe = v3 && GetEnvironmentVariableW(L"DAWN_COMPANION_WORLD_PROBE",
         configuredWorld.data(), static_cast<DWORD>(configuredWorld.size())) == 1 && configuredWorld[0] == L'1';
+    const bool gameHandoff = worldProbe && GetEnvironmentVariableW(L"DAWN_COMPANION_GAME_HANDOFF",
+        configuredWorld.data(), static_cast<DWORD>(configuredWorld.size())) == 1 && configuredWorld[0] == L'1';
+    HandoffTest game{host};
     const bool sendInvite = !worldProbe || host;
     const bool receiveInvite = !worldProbe || !host;
     client::WorldDestination destination{};
@@ -146,10 +212,13 @@ int main(int argc, char** argv) {
                 && world.destination == destination && world.token.ticket == incomingTicket
                 && client::protocol::ticket(world.token.nonce.data()))
                 probeObserved = client::respond_world_probe(world, true);
+            if (gameHandoff && probeObserved && !game.opened) game.begin(world);
         }
+        if (gameHandoff) game.tick();
         const bool sentComplete = !sendInvite || (sent && (!v2 || intentReceived) && (!v3 || preflightObserved));
         const bool receivedComplete = !receiveInvite || (received && (!v2 || accepted));
-        if (sentComplete && receivedComplete && (!worldProbe || probeObserved)) {
+        if (!game.valid) break;
+        if (sentComplete && receivedComplete && (!worldProbe || probeObserved) && (!gameHandoff || game.closed)) {
             if (completedAt == 0) completedAt = now;
             if (now - completedAt >= 1000) break;
         }
@@ -157,7 +226,10 @@ int main(int argc, char** argv) {
     }
     client::shutdown();
     if ((sendInvite && (!sent || (v2 && !intentReceived) || (v3 && !preflightObserved)))
-        || (receiveInvite && (!received || (v2 && !accepted))) || (worldProbe && !probeObserved)) {
+        || (receiveInvite && (!received || (v2 && !accepted))) || (worldProbe && !probeObserved)
+        || (gameHandoff && (!game.closed || !game.valid))) {
+        if (gameHandoff) std::fprintf(stderr, "GAME1 open=%d closed=%d valid=%d sent=%u received=%u\n",
+                                     game.opened, game.closed, game.valid, game.sent, game.received);
         std::fprintf(stderr, "FAIL: native worker send=%u receive=%u accept=%u intent=%u preflight=%u probe_sent=%u probe_observed=%u protocol=%u\n",
                      sent ? 1U : 0U, received ? 1U : 0U, accepted ? 1U : 0U, intentReceived ? 1U : 0U,
                      preflightObserved ? 1U : 0U, probeRequested ? 1U : 0U, probeObserved ? 1U : 0U, v3 ? 3U : v2 ? 2U : 1U);

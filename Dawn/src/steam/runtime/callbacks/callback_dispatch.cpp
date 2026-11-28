@@ -6,6 +6,7 @@
 #include "../../../core/logging/log.h"
 #include "../../../core/multiplayer/activity_binding.h"
 #include "../../../core/multiplayer/companion.h"
+#include "../../../core/multiplayer/paired_tower.h"
 #include "../../../core/ui/busy/busy.h"
 #include "../../../server/runtime/server_runtime.h"
 #include "../internal.h"
@@ -132,6 +133,7 @@ void run_callbacks() noexcept {
         server::service(now);
         core::multiplayer::activity_binding::service_world_probe(world);
         if (traced.requestGeneration != 0) core::multiplayer::activity_binding::trace_invitation_world(traced);
+        core::multiplayer::paired_tower::service(GetTickCount64());
         client::content::investment::worker::service(now);
     }
 }

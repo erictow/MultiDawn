@@ -148,6 +148,7 @@ namespace MultiDawn.Launcher
         /** Post-authenticated bounded launcher control messages. They are not gameplay packets. */
         public event Action<string> ControlReceived;
         internal event Action<long, string, string> ConnectionControlReceived;
+        internal event Func<long, string, string, Task> ConnectionGameReceived;
         public long ConnectionGeneration { get { lock (sync) return connectionGeneration; } }
         internal void ConnectionSnapshot(out long generation, out string identity)
         { lock (sync) { generation = connectionGeneration; identity = peer == null ? "" : peerId; } }
@@ -177,10 +178,22 @@ namespace MultiDawn.Launcher
 
         public Task SendControlAsync(string message) { return SendControlAsync(message, ConnectionGeneration); }
 
-        public async Task SendControlAsync(string message, long expectedGeneration)
+        public Task SendControlAsync(string message, long expectedGeneration)
         {
             if (String.IsNullOrEmpty(message) || message.Length > 1024) throw new ArgumentException("Invalid control message size.");
             foreach (char value in message) if (value < 32 || value > 126) throw new ArgumentException("Control messages must be printable ASCII.");
+            return SendProtectedAsync("CONTROL " + message, expectedGeneration);
+        }
+
+        internal Task SendGameAsync(string message, long expectedGeneration)
+        {
+            if (message == null || !message.StartsWith("GAME1 ", StringComparison.Ordinal) || message.Length > PairProtection.MaximumPlaintext)
+                throw new ArgumentException("Invalid game message.");
+            return SendProtectedAsync(message, expectedGeneration);
+        }
+
+        private async Task SendProtectedAsync(string message, long expectedGeneration)
+        {
             TcpClient client; SemaphoreSlim gate; PairProtection protection; SessionLifetime current; CancellationToken cancellation;
             lock (sync)
             {
@@ -192,7 +205,7 @@ namespace MultiDawn.Launcher
             }
             try
             {
-                await SerializedWriteAsync(client.GetStream(), gate, protection, "CONTROL " + message, cancellation).ConfigureAwait(false);
+                await SerializedWriteAsync(client.GetStream(), gate, protection, message, cancellation).ConfigureAwait(false);
             }
             finally { current.WorkerDone(); }
         }
@@ -473,10 +486,24 @@ namespace MultiDawn.Launcher
         private async Task ReadPeerAsync(TcpClient client, SemaphoreSlim writes, PairProtection protection, SessionLifetime current, CancellationToken cancellation)
         {
             NetworkStream stream = client.GetStream();
+            // Keep read-ahead separate from the socket writer. Bulk game frames often arrive
+            // together, and the first read after the handshake must retain the following line.
+            Stream input = new BufferedStream(stream, 8192);
             while (true)
             {
-                string line = protection.Open(await ReadLineAsync(stream, 10000, cancellation, PairProtection.MaximumWireLength).ConfigureAwait(false));
+                string line = protection.Open(await ReadLineAsync(input, 10000, cancellation, PairProtection.MaximumWireLength).ConfigureAwait(false));
                 if (line == "PING") await SerializedWriteAsync(stream, writes, protection, "PONG", cancellation).ConfigureAwait(false);
+                else if (line.StartsWith("GAME1 ", StringComparison.Ordinal))
+                {
+                    Func<long, string, string, Task> receive;
+                    long generation; string source;
+                    lock (sync) {
+                        if (lifetime != current || peer != client) return;
+                        receive = ConnectionGameReceived; generation = connectionGeneration; source = peerId;
+                    }
+                    // Apply backpressure to this peer without holding the session lock.
+                    if (receive != null) await receive(generation, source, line).ConfigureAwait(false);
+                }
                 else if (line.StartsWith("CONTROL ", StringComparison.Ordinal))
                 {
                     string message = line.Substring(8);
@@ -529,7 +556,7 @@ namespace MultiDawn.Launcher
             }
         }
 
-        internal static async Task<string> ReadLineAsync(NetworkStream stream, int milliseconds, CancellationToken cancellation, int maximum = 512)
+        internal static async Task<string> ReadLineAsync(Stream stream, int milliseconds, CancellationToken cancellation, int maximum = 512)
         {
             byte[] one = new byte[1];
             StringBuilder line = new StringBuilder();

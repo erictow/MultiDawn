@@ -4,6 +4,7 @@
 #include <imgui.h>
 
 #include "../../core/ui/modules/registry/ui_module_registry.h"
+#include "../../core/multiplayer/paired_tower.h"
 #include "../../core/ui/scaling/dpi/ui_dpi_scaling.h"
 #include "../runtime/social.h"
 
@@ -39,10 +40,15 @@ void draw_page() noexcept {
     if (!canInvite) { ImGui::TextWrapped("A party invitation is available when the game publishes a joinable session."); }
     if (g_result != nullptr) { ImGui::TextWrapped("%s", g_result); }
     social::PendingInvitation pending{};
-    if (social::pending_invitation(pending)) {
+    const bool invited = social::pending_invitation(pending);
+    const auto* towerStatus = core::multiplayer::paired_tower::status();
+    if (towerStatus != nullptr) ImGui::TextWrapped("%s", towerStatus);
+    if (invited) {
         ImGui::Spacing(); ImGui::Separator(); ImGui::Spacing();
         ImGui::Text("Party invitation from %s", peer.name.data());
-        if (pending.waitingForAuthorization) { ImGui::TextDisabled("Waiting for host authorization"); }
+        if (pending.waitingForAuthorization && towerStatus == nullptr) {
+            ImGui::TextDisabled("Waiting for host authorization");
+        }
         ImGui::BeginDisabled(pending.waitingForAuthorization);
         if (ImGui::Button("Accept invitation")) {
             g_result = social::accept_invitation(pending.id)
@@ -78,9 +84,11 @@ bool draw_invitation_notice() noexcept {
     constexpr auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs
                            | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize
                            | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoMove;
+    const auto* towerStatus = core::multiplayer::paired_tower::status(invitation.ticket.data());
     if (ImGui::Begin("##dawn_party_invitation", nullptr, flags)) {
         ImGui::Text("Party invitation from %s", peer.name.data());
-        ImGui::TextUnformatted(invitation.waitingForAuthorization
+        if (towerStatus != nullptr) ImGui::TextUnformatted(towerStatus);
+        else ImGui::TextUnformatted(invitation.waitingForAuthorization
             ? "Waiting for host authorization" : "Open Dawn > Friends to accept or decline.");
     }
     ImGui::End();

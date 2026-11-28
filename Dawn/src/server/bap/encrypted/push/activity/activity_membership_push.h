@@ -10,6 +10,10 @@
 
 namespace dawn::server::bap::encrypted::push::activity {
 
+/** Builds the current creator's unmodified membership for evaluating a proposed remote slot. */
+[[nodiscard]] bool build_paired_world_base(state::activity::HostRegionKey region, std::int32_t reportedRegion,
+    middleware::bap::activity_message::replicate_membership::MembershipSnapshot& output) noexcept;
+
 /**
  * Appends one current membership svc9 notification and advances its local nonce.
  * @param scratch Lock-owned transform buffers.
@@ -21,12 +25,12 @@ namespace dawn::server::bap::encrypted::push::activity {
  * @return True when the snapshot and notification encode atomically.
  */
 [[nodiscard]] bool
-append_membership_notification(Scratch& scratch,
+append_membership_notification(const Session& session, Scratch& scratch,
                                const activity_message::ActivityPlan& activity,
                                std::span<const std::byte, state::kAesKeySize> key,
                                std::array<std::byte, state::kBapNonceSize>& nonce,
                                std::span<std::byte> response,
-                               std::size_t& written) noexcept;
+                               std::size_t& written, std::uint32_t& pairedMemberMask) noexcept;
 
 /** Encodes only the immutable membership/advertisement after-image supplied by the coordinator. */
 [[nodiscard]] bool append_membership_notification(

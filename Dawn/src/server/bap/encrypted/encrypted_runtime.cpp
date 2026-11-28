@@ -8,6 +8,7 @@
 #include "../../../middleware/secure_channel/runtime.h"
 #include "../../../state/runtime/runtime.h"
 #include "../internal.h"
+#include "../paired_world_membership.h"
 #include "activity_transaction/activity_transaction_notifications.h"
 #include "bap_connection_publication.h"
 #include "internal.h"
@@ -272,6 +273,7 @@ bool consume(Session& session,
         }
         handled = handled && pinnedAdvertisementCurrent && bindingLineageCurrent
                   && regionLineageCurrent && regionSourceCurrent
+                  && paired_world_frame_current_locked(session, notificationStaging.pairedMemberMask)
                   && framedSize <= response.size()
                   && transactions::commit(outcome, publication);
         if (!handled) {

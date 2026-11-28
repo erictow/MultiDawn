@@ -3,6 +3,7 @@
 #include "../../client/network/consumer.h"
 #include "../../core/logging/log.h"
 #include "../../core/multiplayer/activity_binding.h"
+#include "../../core/multiplayer/paired_tower.h"
 #include "../bap/runtime.h"
 #include "../gameplay/gameplay_runtime.h"
 #include "../http/server_http.h"
@@ -55,6 +56,7 @@ void service(std::uint64_t now) noexcept {
 
 /** Unregisters Server consumers in reverse registration order. */
 void shutdown() noexcept {
+    core::multiplayer::paired_tower::reset();
     core::multiplayer::activity_binding::reset();
     ui::runtime::shutdown();
     gameplay::shutdown();

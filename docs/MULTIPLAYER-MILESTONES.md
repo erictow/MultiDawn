@@ -7,11 +7,12 @@ component tests do not mark a gameplay milestone complete.
 | --- | --- | --- |
 | 1 | Two players | Host and guest join one actual lobby/activity through MultiDawn. Both games show the other Guardian and its live movement. Each player retains their own local profile and save. |
 | 2 | Three-player fireteam | The host and two guests share the activity and see both other players. Invitations, join/leave and failure handling preserve each player's identity and ownership. |
-| 3 | Six players and project completion | Six Guardians can play together, including the restored raids. Combat, enemies, objectives, death/revive and activity transitions synchronize, with independent saves and bounded disconnect cleanup. |
+| 3 | Six-player lobby | A host and five guests can connect concurrently, enter one lobby and see all six Guardians move. |
+| 4 | Six players playing a strike | All six Guardians enter the same strike and play through an encounter together. Combat, enemies, objectives, death/revive and activity transitions synchronize, with independent saves and disconnect cleanup. |
 
-Milestone 1 is the current implementation target. The launcher still blocks
-multiplayer Play while activity handoff and remote Guardian replication are
-incomplete. No milestone has yet passed its multi-PC gameplay checks.
+Milestone 1 is the current implementation target. **Launch native test** can
+attempt a Tower invitation handoff. Its result must be checked on two PCs.
+The launcher keeps regular multiplayer Play disabled during these tests.
 
 Each PC keeps its account, inventory, local profile service and saves. The host
 owns the shared activity. Guests must not replace the host's account or disable
@@ -54,12 +55,11 @@ invite and grant lifetime, route, and reliable queues. Keep surviving players'
 slots stable across departure, and test disconnect and rejoin in a real
 three-player activity. The current one-partner launcher remains the ceiling.
 
-For milestone 3, verify whether the archived game accepts the longer reliable
+For milestones 3 and 4, verify whether the archived game accepts the longer reliable
 message. If its receiver cannot assemble that run, recover a native update
 sequence that splits the roster into smaller valid publications. Confirm
 capacity for five guests on their own routes before bringing up all six clients.
 Use one authority for each shared encounter, with client movement and combat
-inputs tied to the exact player and activity. A raid test must cover encounter
-transitions, combat, death and revive, a wipe, and a player leaving or returning
-while each PC's save stays local. This is the implementation direction, pending
-native gameplay evidence.
+inputs tied to the exact player and activity. Run the six-player strike with
+encounter transitions, combat, death and revive, and a player leaving or
+returning while each PC's save stays local.

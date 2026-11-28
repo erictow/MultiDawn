@@ -1,5 +1,6 @@
 #include "../src/core/multiplayer/activity_binding.h"
 #include "../src/core/multiplayer/companion.h"
+#include "../src/core/multiplayer/paired_tower.h"
 #include "../src/client/hooks/bootflow/native_identity_observation.h"
 #include "../src/core/logging/log.h"
 #include "../src/server/bap/local_identity_snapshot.h"
@@ -43,6 +44,7 @@ struct Fixture {
     bool sourceConnect{true}, wrongSourceReceipt{}, missingAccount{};
     bool playerSourceObserved{}, missingIdentityObserved{}, incompleteIdentityObserved{}, missingConnectObserved{};
     bool replaceSourceReceipt{}, changedSourceObserved{};
+    unsigned handoffs{};
     mp::WorldProbeToken probe{};
     unsigned creatorCalls{}, collectCalls{}, lineageChecks{}, worldReads{}, worldRouteReads{}, inviteChecks{};
     unsigned pins{}, releases{}, logs{}, sourceReceiptReads{};
@@ -258,6 +260,7 @@ void world_probe_tests() {
     binding::service_world_probe(reply);
     CHECK(fixture.sawBothWorlds);
     CHECK(fixture.playerSourceObserved);
+    CHECK(fixture.handoffs == 0); // The test destination is outside the Tower.
 
     fixture.sawBothWorlds = false;
     binding::trace_invitation_world(invitation);
@@ -291,6 +294,46 @@ void world_probe_tests() {
     fixture.sourceReceiptReads = 0;
     binding::service_world_probe(incoming);
     CHECK(fixture.changedSourceObserved);
+
+    world_fixture(GetTickCount64());
+    constexpr std::string_view tower = "city_tower_social_d2";
+    std::copy(tower.begin(), tower.end(), fixture.creator.destination.packageName.begin());
+    fixture.creator.destination.packageNameLength = static_cast<std::uint8_t>(tower.size());
+    fixture.creator.destination.activityIndex = 20;
+    incoming.destination = {};
+    std::copy(tower.begin(), tower.end(), incoming.destination.package.begin());
+    incoming.destination.activity = 20;
+    incoming.destination.region = fixture.creator.reportedRegion;
+    binding::service_world_probe(incoming);
+    CHECK(fixture.handoffs == 1 && fixture.guestReady);
+    fixture.sourceConnect = false;
+    binding::service_world_probe(incoming);
+    CHECK(fixture.handoffs == 1 && fixture.missingConnectObserved);
+}
+
+void player_wire_tests() {
+    namespace player = mp::tower_player;
+    const player::Publication actual{{100, -1, -600, 200, 300, 400, 500},
+        {32, 0, true, true, {0, 0x12345678, 56, -1, 2, true}, {}}};
+    player::Bytes bytes{};
+    CHECK(player::encode(actual, bytes));
+    CHECK(bytes[0] == 1 && bytes[1] == 7 && bytes[2] == 32 && bytes[3] == 0);
+    player::Publication parsed{};
+    CHECK(player::decode(bytes, parsed) && parsed == actual);
+    const auto member = player::member(parsed);
+    CHECK(member.present && member.identity.memberKey == 100 && member.identity.field3 == 200
+        && member.identity.accountSoid == 300 && member.identity.field5 == 400);
+    CHECK(member.hasSynchronizationToken && member.synchronizationToken == 0
+        && member.currentLeg.regionIndex == 56 && !member.pendingLeg.present);
+    CHECK(!player::decode(std::span(bytes).first(bytes.size() - 1), parsed) && parsed == actual);
+    bytes[1] |= 0x80;
+    CHECK(!player::decode(bytes, parsed) && parsed == actual);
+    auto missingIdentity = actual;
+    missingIdentity.identity.joinIdentity = 0;
+    CHECK(!player::encode(missingIdentity, bytes));
+    auto nonCanonical = actual;
+    nonCanonical.region.pendingLeg.sliceSetHash = 1;
+    CHECK(!player::encode(nonCanonical, bytes));
 }
 } // namespace
 
@@ -414,6 +457,13 @@ bool respond_world_probe(const WorldProbeEvent&, bool ready) noexcept {
     return true;
 }
 }
+namespace dawn::core::multiplayer::paired_tower {
+void begin(const WorldProbeEvent&, const activity_binding::WorldObservation& world,
+           const tower_player::Publication& player) noexcept {
+    CHECK(player.identity.memberKey == world.human.creatorMachineId && player.identity.accountSoid != 0);
+    ++fixture.handoffs;
+}
+}
 namespace dawn::core::log {
 void write(Channel, Level, std::string_view line) noexcept {
     ++fixture.logs;
@@ -435,7 +485,7 @@ void write(Channel, Level, std::string_view line) noexcept {
 }
 
 int main() {
-    boundary_tests(); lifetime_tests(); world_binding_tests(); world_probe_tests();
+    boundary_tests(); lifetime_tests(); world_binding_tests(); world_probe_tests(); player_wire_tests();
     CHECK(SetEnvironmentVariableW(L"DAWN_ACTIVITY_BINDING_TRACE", nullptr) != FALSE);
     reset(); binding::service(100); binding::reset();
     CHECK(fixture.creatorCalls == 0 && fixture.logs == 0);

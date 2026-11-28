@@ -15,6 +15,7 @@ if (-not (Test-Path -LiteralPath $compiler)) { throw 'The Windows .NET Framework
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $exe = Join-Path $output 'MultiDawn.Launcher.exe'
 $sources = @((Join-Path $PSScriptRoot 'Program.cs'), (Join-Path $PSScriptRoot 'Pairing.cs'), (Join-Path $PSScriptRoot 'PairProtection.cs'), (Join-Path $PSScriptRoot 'PairProtectionTests.cs'), (Join-Path $PSScriptRoot 'RuntimeBridge.cs'), (Join-Path $PSScriptRoot 'RuntimeBridgeTests.cs'), (Join-Path $PSScriptRoot 'NativeCompanionTest.cs'), (Join-Path $PSScriptRoot 'Friends.cs'), (Join-Path $PSScriptRoot 'FriendsTests.cs'), (Join-Path $PSScriptRoot 'InviteLedger.cs'), (Join-Path $PSScriptRoot 'InvitationV2Tests.cs'), (Join-Path $PSScriptRoot 'NativeGamePreflight.cs'), (Join-Path $PSScriptRoot 'NativeGamePreflightTests.cs'))
+$sources += Join-Path $PSScriptRoot 'RuntimeBridgeGame.cs'
 & $compiler /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /out:$exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll $sources
 if ($LASTEXITCODE -ne 0) { throw 'Launcher compilation failed.' }
 if ($RunTests) {

@@ -189,6 +189,10 @@ struct MembershipSnapshot final {
     return mask;
 }
 
+[[nodiscard]] constexpr std::uint32_t remote_human_slot_mask(const MembershipSnapshot& snapshot) noexcept {
+    return member_mask(snapshot) & ~((1U << kFirstRemoteHumanSlot) - 1U);
+}
+
 [[nodiscard]] constexpr std::size_t meaningful_bits(const MembershipSnapshot& snapshot) noexcept {
     return kMeaningfulBitCount
            + (snapshot.citizen.present ? kRemoteMemberBitCount + kDescriptorBitCount : 0U)

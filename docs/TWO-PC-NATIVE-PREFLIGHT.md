@@ -1,9 +1,10 @@
 # Two-PC native connection test
 
-This test connects two running Dawn games to their paired MultiDawn launchers.
-It checks the real native companion, presence and invitation path across the
-LAN. Shared activities and remote Guardian movement remain unfinished;
-multiplayer Play stays disabled. It does not pass the two-player milestone.
+This test connects two running Dawn games to their paired MultiDawn launchers
+and attempts to publish each Guardian into the other game's Tower roster. The
+test uses **Launch native test**. Regular multiplayer Play remains disabled.
+Use the checks below to verify whether both Guardians are visible and can move
+together.
 
 Start with this PC and one other PC. A third PC becomes useful after the
 two-player milestone, for the three-player fireteam work.
@@ -51,9 +52,15 @@ helper can share packages through hard links.
    The launcher verifies the fixture marker and pinned DLL before starting.
 5. Leave the launchers open. Watch the test status for the local game connection
    and the other game's presence. Enter the Tower in each game when ready.
-6. Check the Dawn Friends page for the paired identity. An invitation and its
-   acceptance should remain an intent awaiting gameplay handoff. They do not
-   place the two Guardians together yet.
+6. On both PCs, land at **Tower Courtyard** and confirm normal movement. Meet
+   at the same landmark, such as the Postmaster stairs. The launcher host sends
+   one invite via **Dawn → Friends → Invite to party**, or through Destiny's
+   **Roster → Friends** if its invite button is enabled. The guest accepts in
+   **Dawn → Friends**.
+7. Give both games 20 seconds. Move and jump on each PC. Check on both screens
+   whether the other Guardian appears and follows those actions. Avoid fast
+   travel during this first check. If a Guardian is missing, capture both logs
+   before sending another invite.
 
 Closing or disconnecting the launcher retires its companion connection. It does
 not kill the game or migrate its profile. A reconnect requires a fresh test
@@ -80,10 +87,11 @@ For older kits, use Task Manager's **Details** tab. Right-click the running
 `bin/x64/Dawn/logs/` or `Dawn/logs/`. Preparation enables core, client and
 server information logging in the test settings.
 
-The launcher enables the existing bounded native session, identity and activity
-traces in this explicit test launch. It does not enable the legacy unsafe probe
-bundle. A native connection or a visible friend verifies that component only;
-two Guardians seeing and moving together remains milestone 1's acceptance test.
+The native test logs the handoff as `ev=paired_tower` and each committed
+roster update as `ev=paired_membership`. Look for `remote_member` staged,
+`wire` published, the authenticated `local_human_route`, and a
+`game_datagram` sent and delivered on each PC. Visible movement in both
+directions is milestone 1's acceptance test.
 
 ### First two-PC run
 

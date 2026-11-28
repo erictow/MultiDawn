@@ -126,7 +126,7 @@ NotificationStageResult stage_notifications(
                                                                    written);
     } else if (activity.delivery == activity_message::Delivery::membershipNotification) {
         complete = push::activity::append_membership_notification(
-            scratch, activity, key, nonce, response, written);
+            session, scratch, activity, key, nonce, response, written, staging.pairedMemberMask);
     } else if (activity.delivery == activity_message::Delivery::globalStateNotification) {
         complete = activity.mutationDomain == activity_message::MutationDomain::destination
             && activity.destinationMutation.prepared
@@ -171,6 +171,10 @@ NotificationStageResult stage_notifications(
                         written,
                         staging);
         return NotificationStageResult::failed;
+    }
+    if (staging.regionBundle) {
+        staging.pairedMemberMask = middleware::bap::activity_message::replicate_membership::remote_human_slot_mask(
+            staging.snapshot.membershipWire);
     }
     staging.result = NotificationStageResult::complete;
     return staging.result;
@@ -230,6 +234,8 @@ NotificationStageResult stage_periodic_notifications(
                         staging);
         return NotificationStageResult::failed;
     }
+    staging.pairedMemberMask = middleware::bap::activity_message::replicate_membership::remote_human_slot_mask(
+        staging.snapshot.membershipWire);
     staging.result = NotificationStageResult::complete;
     return staging.result;
 }

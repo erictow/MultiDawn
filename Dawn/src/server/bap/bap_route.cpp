@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstdio>
 #include <limits>
+#include <string_view>
 
 #include "../../core/logging/log.h"
 #include "../../state/activity/runtime.h"
@@ -12,6 +13,8 @@
 #include "../gameplay/resolution/address_resolution_host.h"
 #include "internal.h"
 #include "local_identity_snapshot.h"
+#include "paired_world_membership.h"
+#include "encrypted/push/activity/activity_membership_push.h"
 #include "runtime.h"
 
 #if defined(DAWN_ACTIVITY_RETIREMENT_TESTS)
@@ -30,6 +33,11 @@ bool g_connectionGenerationExhausted{};
 std::uint64_t g_accountGeneration{};
 /** Explicit last accepted creator-owned authoritative region event for the HUD. */
 HudRegionAnchor g_hudRegionAnchor{};
+namespace roster = core::multiplayer::world_roster;
+// One allocator per loaded module. A new creator/region never recycles a native slot.
+roster::Projection g_pairedRoster{};
+gameplay::resolution::AuthenticatedRoute g_pairedControl{};
+bool g_pairedRosterDirty{};
 /** Exact roots whose fenced source cascade is waiting for a pinned group row. */
 std::array<state::activity::ActivityInstanceKey, state::activity::kSessionCapacity>
     g_pendingActivityRetirements{};
@@ -92,6 +100,9 @@ void detach_stale_borrowed_activity(Session& session) noexcept {
 
 /** Detaches one session's staged binding state, then retires its optional BAP lease. */
 void retire_session_activity_locked(Session& session) noexcept {
+    const auto recipient = g_pairedRoster.recipient();
+    if (recipient && recipient.binding == session.activity.key && g_pairedRoster.prune(0, nullptr, true))
+        g_pairedRosterDirty = true;
     const state::activity::ActivityInstanceKey owned =
         lifecycle::detach_owned_activity(session.activity);
     if (static_cast<bool>(owned)) {
@@ -148,6 +159,8 @@ void publish_account_mutation(Session& origin) noexcept {
 
 /** @param session Its secrets and identity are wiped. */
 void clear_session(Session& session) noexcept {
+    if (session.authenticationKey && g_pairedControl.handle.owner == session.authenticationKey
+        && g_pairedRoster.prune(0, nullptr, true)) g_pairedRosterDirty = true;
     gameplay::resolution::release_owner(session.authenticationKey);
     SecureZeroMemory(&session, sizeof session);
     // Secure zeroing alone would lose semantic sentinels such as activityAdvertisedRegion == -1.
@@ -669,10 +682,11 @@ bool snapshot_current_creator_activity(CreatorActivitySnapshot& output) noexcept
     return copied;
 }
 
-bool snapshot_creator_control_route(state::activity::BindingKey requested,
-                                    gameplay::resolution::AuthenticatedRoute& output) noexcept {
+namespace {
+
+bool creator_control_route_locked(state::activity::BindingKey requested,
+                                 gameplay::resolution::AuthenticatedRoute& output) noexcept {
     output = {};
-    AcquireSRWLockShared(&g_lock);
     const Session* creator = current_creator_locked(requested);
     bool copied = false;
     if (creator != nullptr && creator->peerInCurrentProcess) {
@@ -688,8 +702,134 @@ bool snapshot_creator_control_route(state::activity::BindingKey requested,
         copied = gameplay::resolution::lookup_unique_authenticated_route(
             std::span(owners).first(count), output);
     }
+    return copied;
+}
+
+bool same_control(const gameplay::resolution::AuthenticatedRoute& left,
+                  const gameplay::resolution::AuthenticatedRoute& right) noexcept {
+    return left.handle && left.handle == right.handle && left.source.address == right.source.address
+        && left.source.port == right.source.port
+        && left.purpose == gameplay::resolution::RoutePurpose::control && left.purpose == right.purpose
+        && !left.peerAddress && !right.peerAddress;
+}
+
+void refresh_paired_rows_locked(std::uint64_t now) noexcept {
+    if (!g_pairedRoster.active()) return;
+    const auto scope = g_pairedRoster.recipient();
+    CreatorActivitySnapshot current{};
+    gameplay::resolution::AuthenticatedRoute control{};
+    const bool live = snapshot_creator_activity_locked(scope.binding, current)
+        && current.hostRegion == scope.region && current.memberKey == scope.localMachine
+        && current.reportedRegion == scope.regionIndex && creator_control_route_locked(scope.binding, control)
+        && same_control(control, g_pairedControl);
+    if (g_pairedRoster.prune(now, gameplay::resolution::validate_peer_address, !live)) g_pairedRosterDirty = true;
+}
+
+} // namespace
+
+bool snapshot_creator_control_route(state::activity::BindingKey requested,
+                                   gameplay::resolution::AuthenticatedRoute& output) noexcept {
+    AcquireSRWLockShared(&g_lock);
+    const bool copied = creator_control_route_locked(requested, output);
     ReleaseSRWLockShared(&g_lock);
     return copied;
+}
+
+bool stage_paired_world_member(const CreatorActivitySnapshot& creator,
+    const gameplay::resolution::AuthenticatedRoute& control, const roster::Peer& peer, roster::SlotHandle& slot) noexcept {
+    slot = {};
+    AcquireSRWLockExclusive(&g_lock);
+    const auto now = GetTickCount64();
+    refresh_paired_rows_locked(now);
+    CreatorActivitySnapshot current{};
+    gameplay::resolution::AuthenticatedRoute selected{};
+    roster::bap::MembershipSnapshot base{};
+    bool staged = false;
+    std::string_view refusal{};
+    if (!snapshot_creator_activity_locked(creator.binding, current) || current != creator) {
+        refusal = "ev=paired_membership stage=stage result=creator_changed";
+    } else if (!creator_control_route_locked(creator.binding, selected) || !same_control(control, selected)
+        || peer.registeredAddress.owner != selected.handle.owner) {
+        refusal = "ev=paired_membership stage=stage result=control_changed";
+    } else if (!encrypted::push::activity::build_paired_world_base(creator.hostRegion, creator.reportedRegion, base)
+        || base.identity.memberKey != creator.memberKey || !base.citizen.present
+        || base.citizen.regionIndex != creator.reportedRegion) {
+        refusal = "ev=paired_membership stage=stage result=base_unavailable";
+    } else {
+        const roster::Recipient scope{creator.binding, selected.handle.owner, creator.hostRegion, creator.memberKey,
+            base.citizen.memberKey, 1, base.epoch, creator.reportedRegion};
+        const auto previous = g_pairedRoster.recipient();
+        // On the same binding, deliver the departure before publishing a replacement in a new slot.
+        if ((previous.binding != scope.binding || !g_pairedRosterDirty || g_pairedRoster.active())
+            && (g_pairedRoster.open(scope) || g_pairedRoster.continue_table(scope))) {
+            staged = g_pairedRoster.add(scope, base, peer, now, gameplay::resolution::validate_peer_address, slot);
+            if (staged) {
+                g_pairedControl = selected;
+                g_pairedRosterDirty = true;
+            } else refusal = "ev=paired_membership stage=stage result=row_refused";
+        } else {
+            refusal = "ev=paired_membership stage=stage result=previous_scope_pending";
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (!refusal.empty()) core::log::write(core::log::Channel::server, core::log::Level::info, refusal);
+    return staged;
+}
+
+bool retire_paired_world_member(state::activity::BindingKey creator, roster::SlotHandle slot) noexcept {
+    AcquireSRWLockExclusive(&g_lock);
+    const auto scope = g_pairedRoster.recipient();
+    gameplay::resolution::PeerAddressHandle registration{};
+    const bool retired = scope.binding == creator && g_pairedRoster.retire(scope, slot, registration);
+    if (retired) g_pairedRosterDirty = true;
+    ReleaseSRWLockExclusive(&g_lock);
+    return retired;
+}
+
+bool renew_paired_world_member(state::activity::BindingKey creator, roster::SlotHandle slot,
+                              std::uint64_t deadline) noexcept {
+    AcquireSRWLockExclusive(&g_lock);
+    const auto now = GetTickCount64();
+    refresh_paired_rows_locked(now);
+    const auto scope = g_pairedRoster.recipient();
+    const bool renewed = scope.binding == creator
+        && g_pairedRoster.renew(scope, slot, now, deadline, gameplay::resolution::validate_peer_address);
+    ReleaseSRWLockExclusive(&g_lock);
+    return renewed;
+}
+
+bool project_paired_world_members_locked(const Session& session, state::activity::HostRegionKey region,
+                                         roster::bap::MembershipSnapshot& wire) noexcept {
+    const auto scope = g_pairedRoster.recipient();
+    if (!scope || scope.binding != session.activity.key || !session.activity.lineage.owns(region.activity)
+        || scope.region != region) return true;
+    const auto now = GetTickCount64();
+    refresh_paired_rows_locked(now);
+    if (!g_pairedRoster.active()) return true;
+    return g_pairedRoster.project(scope, wire, now, gameplay::resolution::validate_peer_address, wire);
+}
+
+bool paired_world_membership_due_locked(const Session& session, std::uint64_t now) noexcept {
+    const auto scope = g_pairedRoster.recipient();
+    if (!scope || scope.binding != session.activity.key || !session.activity.lineage.owns(scope.region.activity))
+        return false;
+    refresh_paired_rows_locked(now);
+    return g_pairedRosterDirty;
+}
+
+bool paired_world_frame_current_locked(const Session& session, std::uint32_t remoteSlots) noexcept {
+    if (remoteSlots == 0) return true;
+    refresh_paired_rows_locked(GetTickCount64());
+    return session.activity.key == g_pairedRoster.recipient().binding && remoteSlots == g_pairedRoster.active_slot_mask();
+}
+
+void settle_paired_world_membership_locked(const Session& session, std::uint32_t remoteSlots) noexcept {
+    if (!g_pairedRosterDirty || g_pairedRoster.recipient().binding != session.activity.key
+        || remoteSlots != g_pairedRoster.active_slot_mask()) return;
+    g_pairedRosterDirty = false;
+    core::log::write(core::log::Channel::server, core::log::Level::info,
+        g_pairedRoster.active() ? "ev=paired_membership stage=wire result=published"
+                                : "ev=paired_membership stage=wire result=removed");
 }
 
 bool snapshot_creator_client_identity(state::activity::BindingKey requested,
@@ -717,6 +857,8 @@ bool snapshot_creator_client_identity(state::activity::BindingKey requested,
 /** Securely retires the current authentication while retaining its connection-owned allocator. */
 void reset_auth_owned_state(Session& session) noexcept {
     retire_session_activity_locked(session);
+    if (session.authenticationKey && g_pairedControl.handle.owner == session.authenticationKey
+        && g_pairedRoster.prune(0, nullptr, true)) g_pairedRosterDirty = true;
     const lifecycle::ConnectionOwnedState connection = lifecycle::connection_owned_state(session);
     gameplay::resolution::release_owner(session.authenticationKey);
     SecureZeroMemory(&session, sizeof session);

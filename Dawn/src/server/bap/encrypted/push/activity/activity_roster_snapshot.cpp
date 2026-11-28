@@ -15,6 +15,7 @@
 #include "../../../../../state/activity/vanilla/homecoming/selection.h"
 #include "../../../../../state/activity/vanilla/homecoming/prologue.h"
 #include <Windows.h>
+#include "../../../paired_world_membership.h"
 #include "../../../../../client/player/player_position.h"
 
 #include <algorithm>
@@ -2364,7 +2365,7 @@ namespace {
     output.burst = burst;
     output.publishesHud = publishesHud;
     if (requires_notification(required, RegionNotification::membership)
-        && !make_membership_wire(lineage.bound,allowArrival && name=="mission_scot"
+        && (!make_membership_wire(lineage.bound,allowArrival && name=="mission_scot"
                 && hasLayout && layout.tag==0x80F47522U,
             allowArrival && name=="adventure_vod" && hasLayout && layout.tag==state::activity::beyond_infinity::kScenario,
             allowArrival && name=="mission_bond" && hasLayout && layout.tag==0x80F47445U,
@@ -2374,7 +2375,8 @@ namespace {
             allowArrival && name=="mission_ember" && hasLayout && layout.tag==state::activity::vanilla::one_au::kScenario,
             allowArrival && name=="mission_towerfall" && hasLayout && layout.tag==state::activity::vanilla::homecoming::kScenario,
             allowArrival && name=="mission_journey" && hasLayout && layout.tag==state::activity::vanilla::adieu::kScenario,
-            membershipAfter, advertisement, output.membershipWire)) {
+            membershipAfter, advertisement, output.membershipWire)
+            || !project_paired_world_members_locked(session, nextHost, output.membershipWire))) {
         gameplay::group::release_host_activity_lineage(advertisementLease);
         return RegionSnapshotBuildResult::failed;
     }

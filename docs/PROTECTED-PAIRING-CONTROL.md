@@ -44,11 +44,13 @@ duplicates, gaps, reflected frames and frames from another transcript are
 rejected. This strict ordering is appropriate for the underlying TCP stream.
 There is no plaintext or older-protocol fallback after pairing.
 
-The existing application control limit remains 1,024 printable ASCII bytes.
-The protected plaintext limit is 1,032 bytes including `CONTROL `, and the
-maximum encoded line is 1,473 characters. Invalid syntax, length, authentication,
-sequence, padding or application messages terminate that connection. Errors do
-not disclose the rejected plaintext or cryptographic material.
+Application controls use up to 1,024 printable ASCII bytes and 1,032 bytes
+including `CONTROL `. The native Tower test's separate `GAME1` messages
+allow up to 2,200 protected plaintext bytes. The encoded line limit is 3,030
+characters. A game payload carries up to 1,500 bytes in canonical Base64.
+Invalid syntax, length, authentication, sequence, padding or application
+messages terminate that connection. Errors omit the rejected plaintext and
+cryptographic material.
 
 ## Lifetime and concurrency
 
@@ -71,10 +73,12 @@ must remain private. This pre-shared-secret construction does not provide
 forward secrecy after disclosure of that secret. Launcher identity pins are
 local contact records, not Steam authentication or native game identities.
 
-The channel currently carries launcher and invitation controls. No native
-resolver keys, account data or gameplay grants are exported by this change.
-Protected framing is a prerequisite for later handoff work; a paired channel
-still does not authorize a human route or establish a shared Destiny activity.
+Both current game runtimes must opt in and open the same accepted invitation
+before the Tower test exchanges its member publications and datagrams. The
+receiver checks the ticket, runtime epochs and sequence. Gameplay carries
+the BAP member identity and region fields required by the native roster.
+Profile inventory, saves and native resolver credentials stay on each PC.
+The local runtime validates and owns each game's resolver registration.
 
 ## Verification
 
@@ -84,7 +88,6 @@ padding and invalid text, old protocol refusal and forged welcome responses.
 The complete suite also exercises saved-friend pins, concurrent social sends,
 reconnect generations and invitation expiry through actual loopback TCP.
 
-The production C++ companion workers pass both native invitation protocol
-versions through the MD3 launcher connection, including accepted intent and
-native exit cleanup while the launcher pair remains connected. These workers
-do not load Destiny or prove that two Guardians share an activity.
+The production C++ companion workers exercise invitations, bidirectional
+1,500-byte payloads and game-channel teardown over the MD3 launcher connection.
+The two-PC Tower test checks the in-game result.

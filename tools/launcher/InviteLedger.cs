@@ -76,11 +76,13 @@ namespace MultiDawn.Launcher
             if (incoming != null && incoming.Active) { incoming.Active = false; records.Add(incoming); }
             return records;
         }
-        internal List<InviteRecord> Expire()
+        // A mutually opened game owns the matching record until a close, explicit revoke,
+        // replacement or context change. Its original offer still expires for preflight.
+        internal List<InviteRecord> Expire(InviteRecord openedGame = null)
         {
             List<InviteRecord> records = new List<InviteRecord>();
-            if (outgoing != null && outgoing.Active && !Live(outgoing)) { outgoing.Active = false; records.Add(outgoing); }
-            if (incoming != null && incoming.Active && !Live(incoming)) { incoming.Active = false; records.Add(incoming); }
+            if (outgoing != null && outgoing != openedGame && outgoing.Active && !Live(outgoing)) { outgoing.Active = false; records.Add(outgoing); }
+            if (incoming != null && incoming != openedGame && incoming.Active && !Live(incoming)) { incoming.Active = false; records.Add(incoming); }
             return records;
         }
         private void Remember(string ticket)

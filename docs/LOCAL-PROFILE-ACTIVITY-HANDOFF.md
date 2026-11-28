@@ -188,10 +188,11 @@ identity receipt and rechecks both boundaries before reporting success.
 
 `ev=world_player_source` reports availability, address method and presence of
 stored synchronization fields when a host-to-guest probe completes. The
-associated identity and connect address remain local. The paired capture
-contained different machine and join identities and the same default account
-identifier. The eventual shared member and player keys must distinguish the
-two Guardians even when the games use the same local profile identifier.
+connect address remains local. The paired capture contained different
+machine and join identities and the same default account identifier. The Tower
+test exchanges the verified member and region fields over an invite-scoped
+game channel. The recipient rejects machine and join collisions. The two PCs
+can keep the same default account identifier in their respective local services.
 
 ## Recipient roster projection
 
@@ -213,10 +214,11 @@ Optional native fields can retain the former occupant's data. Reusing a slot
 requires retiring the old rows and proving a newer native table lifetime.
 Tower's wire epoch is zero and may repeat across table lifetimes.
 
-The resolver's `validate_peer_address` checks all 86 bytes with the exact
-registration handle under its own lock. This is a point-in-time check. A
-future controller must serialize grant changes and revalidate before
-committing a publication or forwarding a datagram. The projector neither
-starts a shared session nor validates a guest's opaque properties. It has no
-live caller yet. The membership tests project and decode six-human rows,
-including sparse rows after a departure and retirement across epochs.
+The Tower controller registers a recipient-local address that resolves to the
+existing embedded gameplay socket. The two regular BAP membership publishers
+include the staged row, and the recipient refreshes after addition or removal.
+The endpoint forwards authenticated human packets over the paired channel and
+sends incoming packets to the recipient's exact human route. Leaving the local
+Tower or closing the paired channel retires the row and route. The test targets
+one Tower region at a time. The two-PC run must confirm whether the game starts
+the native peer connection and renders both Guardians.
