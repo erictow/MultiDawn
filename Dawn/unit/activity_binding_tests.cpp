@@ -4,19 +4,27 @@
 #include "../src/client/hooks/bootflow/native_identity_observation.h"
 #include "../src/core/logging/log.h"
 #include "../src/server/bap/local_identity_snapshot.h"
+#include "../src/server/bap/paired_world_membership.h"
+#include "../src/server/gameplay/endpoint/gameplay_endpoint.h"
 #include "../src/server/gameplay/gameplay_advertisement.h"
 #include "../src/server/gameplay/peer/peer_transport.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <vector>
 
 namespace mp = dawn::core::multiplayer;
 namespace binding = mp::activity_binding;
 namespace bap = dawn::server::bap;
 namespace gameplay = dawn::server::gameplay;
+namespace endpoint = gameplay::endpoint;
+namespace resolver = gameplay::resolution;
 namespace observation = mp::identity_observation;
+namespace tower = mp::paired_tower;
 namespace world_view = dawn::client::hooks::bootflow::native_replication_observer;
 
 namespace {
@@ -26,6 +34,21 @@ void check(bool value, int line) {
     if (!value) { std::fprintf(stderr, "FAIL activity binding line %d\n", line); std::exit(1); }
 }
 #define CHECK(value) check((value), __LINE__)
+
+struct Handoff {
+    endpoint::RoutedConsumer ingress{};
+    mp::WorldProbeToken token{};
+    resolver::PeerAddressHandle address{};
+    mp::world_roster::Peer peer{};
+    mp::world_roster::SlotHandle slot{};
+    resolver::AuthenticatedRoute deliveredRoute{};
+    resolver::RouteHandle releasedContext{};
+    std::array<std::byte, dawn::middleware::gameplay::descriptor::kNetAddrSize> alias{};
+    std::deque<mp::WorldFrame> incoming{};
+    std::vector<mp::WorldFrame> outgoing{}, delivered{};
+    bool channelCurrent{}, canSend{}, allowStage{true};
+    unsigned opens{}, closes{}, stages{}, renewals{}, retirements{}, revocations{};
+};
 
 struct Fixture {
     bap::CreatorActivitySnapshot creator{};
@@ -44,7 +67,7 @@ struct Fixture {
     bool sourceConnect{true}, wrongSourceReceipt{}, missingAccount{};
     bool playerSourceObserved{}, missingIdentityObserved{}, incompleteIdentityObserved{}, missingConnectObserved{};
     bool replaceSourceReceipt{}, changedSourceObserved{};
-    unsigned handoffs{};
+    Handoff handoff{};
     mp::WorldProbeToken probe{};
     unsigned creatorCalls{}, collectCalls{}, lineageChecks{}, worldReads{}, worldRouteReads{}, inviteChecks{};
     unsigned pins{}, releases{}, logs{}, sourceReceiptReads{};
@@ -80,7 +103,16 @@ struct Fixture {
     }
 } fixture;
 
-void reset() { fixture = Fixture{}; }
+void reset() { tower::reset(); fixture = Fixture{}; }
+
+mp::WorldFrame make_frame(mp::WorldFrameKind kind, std::span<const std::uint8_t> bytes) {
+    mp::WorldFrame frame{};
+    CHECK(bytes.size() <= frame.bytes.size());
+    frame.kind = kind;
+    frame.size = bytes.size();
+    std::copy(bytes.begin(), bytes.end(), frame.bytes.begin());
+    return frame;
+}
 void rejected(binding::Result expected) {
     binding::Observation output{};
     output.groupMachineId = 123;
@@ -260,7 +292,7 @@ void world_probe_tests() {
     binding::service_world_probe(reply);
     CHECK(fixture.sawBothWorlds);
     CHECK(fixture.playerSourceObserved);
-    CHECK(fixture.handoffs == 0); // The test destination is outside the Tower.
+    CHECK(fixture.handoff.opens == 0); // The test destination is outside the Tower.
 
     fixture.sawBothWorlds = false;
     binding::trace_invitation_world(invitation);
@@ -305,10 +337,165 @@ void world_probe_tests() {
     incoming.destination.activity = 20;
     incoming.destination.region = fixture.creator.reportedRegion;
     binding::service_world_probe(incoming);
-    CHECK(fixture.handoffs == 1 && fixture.guestReady);
+    CHECK(fixture.handoff.opens == 1 && fixture.guestReady);
     fixture.sourceConnect = false;
     binding::service_world_probe(incoming);
-    CHECK(fixture.handoffs == 1 && fixture.missingConnectObserved);
+    CHECK(fixture.handoff.opens == 1 && fixture.missingConnectObserved);
+}
+
+std::uint64_t accept_tower_invite() {
+    const auto now = GetTickCount64();
+    world_fixture(now);
+    constexpr std::string_view name = "city_tower_social_d2";
+    std::copy(name.begin(), name.end(), fixture.creator.destination.packageName.begin());
+    fixture.creator.destination.packageNameLength = static_cast<std::uint8_t>(name.size());
+    fixture.creator.destination.activityIndex = 20;
+    mp::WorldProbeEvent request{};
+    request.kind = mp::WorldProbeKind::request;
+    request.token.ticket[0] = 'A';
+    request.token.nonce[0] = 'B';
+    request.deadline = now + mp::kWorldProbeTimeoutMs;
+    std::copy(name.begin(), name.end(), request.destination.package.begin());
+    request.destination.activity = fixture.creator.destination.activityIndex;
+    request.destination.region = fixture.creator.reportedRegion;
+    binding::service_world_probe(request);
+    CHECK(fixture.guestReplied && fixture.guestReady);
+    CHECK(fixture.handoff.opens == 1 && fixture.handoff.ingress != nullptr);
+    CHECK(tower::status("A") != nullptr && tower::status("C") == nullptr);
+    return now;
+}
+
+void queue_remote_player(std::uint64_t machine = 0x1002) {
+    const mp::tower_player::Publication partner{{machine, -1, -1, 12, 3, 14, 15}, {}};
+    mp::tower_player::Bytes bytes{};
+    CHECK(mp::tower_player::encode(partner, bytes));
+    fixture.handoff.incoming.push_back(make_frame(mp::WorldFrameKind::publication, bytes));
+}
+
+void paired_tower_tests() {
+    auto now = accept_tower_invite();
+    auto& transport = fixture.handoff;
+    tower::service(now);
+    CHECK(transport.outgoing.empty());
+    transport.canSend = true;
+    queue_remote_player();
+    const std::array<std::uint8_t, 3> peerEarly{3, 9, 255};
+    const std::array<std::uint8_t, 3> peerEarlySecond{8, 7, 6};
+    transport.incoming.push_back(make_frame(mp::WorldFrameKind::datagram, peerEarly));
+    transport.incoming.push_back(make_frame(mp::WorldFrameKind::datagram, peerEarlySecond));
+    tower::service(now + 1);
+    CHECK(transport.stages == 1 && transport.slot && transport.address);
+    CHECK(transport.peer.human.identity.memberKey == 0x1002 && transport.peer.human.identity.field3 == 12
+        && transport.peer.human.identity.accountSoid == 3);
+    CHECK(transport.alias[0] == std::byte{127} && transport.alias[1] == std::byte{64}
+        && transport.peer.human.address == transport.alias);
+    CHECK(transport.outgoing.size() == 1 && transport.outgoing[0].kind == mp::WorldFrameKind::publication);
+    const auto& sent = transport.outgoing[0];
+    mp::tower_player::Publication own{};
+    CHECK(mp::tower_player::decode(std::span(sent.bytes).first(sent.size), own));
+    CHECK(own.identity.memberKey == fixture.world.creatorMachineId && own.identity.joinIdentity == 2);
+    CHECK(transport.delivered.empty()); // The first two remote datagrams wait for the local game.
+
+    using Outcome = endpoint::RoutedIngressResult;
+    std::array<std::uint8_t, mp::kWorldFrameMaxBytes> localData{};
+    for (std::size_t i = 0; i < localData.size(); ++i) localData[i] = static_cast<std::uint8_t>(i);
+    const auto packet = std::as_bytes(std::span(localData));
+    const resolver::AuthenticatedRoute human{{fixture.route.handle.owner, 14}, fixture.route.source,
+        resolver::RoutePurpose::human, transport.address};
+    CHECK(transport.ingress(fixture.route, packet, now + 2) == Outcome::unhandled);
+    auto wrong = human;
+    ++wrong.peerAddress.generation;
+    CHECK(transport.ingress(wrong, packet, now + 2) == Outcome::rejected);
+    wrong = human;
+    wrong.source.address = 0xC0A80103; // A paired remote host still isn't the local game socket.
+    CHECK(transport.ingress(wrong, packet, now + 2) == Outcome::rejected);
+    CHECK(transport.ingress(human, packet, now + 2) == Outcome::handled);
+    wrong = human;
+    --wrong.handle.generation;
+    CHECK(transport.ingress(wrong, packet, now + 2) == Outcome::rejected);
+    CHECK(transport.outgoing.size() == 2 && transport.outgoing[1].kind == mp::WorldFrameKind::datagram);
+    CHECK(transport.outgoing[1].size == localData.size() && transport.outgoing[1].bytes == localData);
+
+    const std::array<std::uint8_t, 2> peerLive{30, 177};
+    transport.incoming.push_back(make_frame(mp::WorldFrameKind::datagram, peerLive));
+    tower::service(now + 3);
+    CHECK(transport.deliveredRoute.handle == human.handle && transport.deliveredRoute.peerAddress == human.peerAddress);
+    CHECK(transport.delivered.size() == 3 && transport.delivered[0].size == peerEarly.size());
+    CHECK(std::ranges::equal(peerEarly, std::span(transport.delivered[0].bytes).first(peerEarly.size())));
+    CHECK(std::ranges::equal(peerEarlySecond, std::span(transport.delivered[1].bytes).first(peerEarlySecond.size())));
+    CHECK(std::ranges::equal(peerLive, std::span(transport.delivered[2].bytes).first(peerLive.size())));
+
+    auto successor = human;
+    ++successor.handle.generation;
+    successor.source.port += 2;
+    wrong = successor;
+    wrong.source.address = 0xC0A80103;
+    CHECK(transport.ingress(wrong, packet, now + 4) == Outcome::rejected);
+    CHECK(!transport.releasedContext);
+    CHECK(transport.ingress(successor, packet, now + 4) == Outcome::handled);
+    CHECK(transport.releasedContext == human.handle);
+    CHECK(transport.ingress(human, packet, now + 4) == Outcome::rejected);
+    transport.incoming.push_back(make_frame(mp::WorldFrameKind::datagram, peerLive));
+    tower::service(now + 5);
+    CHECK(transport.deliveredRoute.handle == successor.handle && transport.deliveredRoute.source.port == successor.source.port);
+
+    const auto firstDeadline = transport.peer.deadline;
+    tower::service(now + 500);
+    CHECK(transport.renewals == 1 && transport.peer.deadline > firstDeadline);
+    CHECK(transport.ingress(successor, packet, transport.peer.deadline) == Outcome::rejected);
+    transport.channelCurrent = false;
+    CHECK(transport.ingress(successor, packet, now + 501) == Outcome::rejected);
+    tower::service(now + 501);
+    CHECK(transport.closes == 1 && transport.retirements == 1 && transport.revocations == 1);
+    CHECK(tower::status() == nullptr && !transport.address && !transport.slot);
+
+    now = accept_tower_invite();
+    transport.canSend = true;
+    queue_remote_player(fixture.creator.memberKey);
+    tower::service(now);
+    CHECK(transport.stages == 0 && transport.revocations == 0 && transport.closes == 1);
+
+    now = accept_tower_invite();
+    transport.canSend = true;
+    transport.allowStage = false;
+    queue_remote_player();
+    tower::service(now);
+    CHECK(transport.stages == 1 && transport.revocations == 1 && transport.closes == 1);
+    CHECK(transport.retirements == 0 && !transport.address && !transport.slot);
+
+    now = accept_tower_invite();
+    transport.canSend = true;
+    queue_remote_player();
+    tower::service(now);
+    CHECK(transport.slot && transport.address);
+    ++fixture.world.generation;
+    tower::service(now + 500);
+    CHECK(transport.closes == 1 && transport.retirements == 1 && transport.revocations == 1);
+    CHECK(transport.renewals == 0);
+
+    now = accept_tower_invite();
+    transport.canSend = true;
+    queue_remote_player();
+    tower::service(now);
+    auto stable = human;
+    stable.peerAddress = transport.address;
+    CHECK(transport.ingress(stable, packet, now + 1) == Outcome::handled);
+    fixture.collectFails = true;
+    transport.incoming.push_back(make_frame(mp::WorldFrameKind::datagram, peerLive));
+    tower::service(now + 500);
+    CHECK(transport.closes == 0 && transport.renewals == 0);
+    CHECK(transport.ingress(stable, packet, now + 501) == Outcome::rejected);
+    CHECK(transport.delivered.empty());
+    fixture.collectFails = false;
+    tower::service(now + 502);
+    CHECK(transport.closes == 0 && transport.renewals == 1 && transport.delivered.size() == 1);
+    CHECK(transport.ingress(stable, packet, now + 503) == Outcome::handled);
+
+    fixture.count = 1; // The same creator still owns its route, but its Guardian has one witness.
+    tower::service(now + 950);
+    CHECK(transport.closes == 0 && transport.renewals == 1);
+    tower::service(now + 1'800);
+    CHECK(transport.closes == 1 && transport.retirements == 1 && transport.revocations == 1);
 }
 
 void player_wire_tests() {
@@ -375,6 +562,33 @@ bool snapshot_creator_client_identity(state::activity::BindingKey creator,
     if (fixture.missingAccount) publication.receipt.raw.accountSoid = 0;
     return true;
 }
+bool stage_paired_world_member(const CreatorActivitySnapshot& creator, const gameplay::resolution::AuthenticatedRoute& control,
+                             const mp::world_roster::Peer& peer, mp::world_roster::SlotHandle& out) noexcept {
+    auto& transport = fixture.handoff;
+    ++transport.stages;
+    CHECK(creator == fixture.creator && control.handle == fixture.route.handle);
+    CHECK(peer.registeredAddress == transport.address && !transport.slot);
+    if (!transport.allowStage) return false;
+    transport.peer = peer;
+    out = transport.slot = {8, 2};
+    return true;
+}
+bool renew_paired_world_member(state::activity::BindingKey binding,
+                              mp::world_roster::SlotHandle slot, std::uint64_t deadline) noexcept {
+    auto& transport = fixture.handoff;
+    CHECK(binding == fixture.creator.binding && slot == transport.slot);
+    CHECK(deadline > transport.peer.deadline);
+    transport.peer.deadline = deadline;
+    ++transport.renewals;
+    return true;
+}
+bool retire_paired_world_member(state::activity::BindingKey binding, mp::world_roster::SlotHandle slot) noexcept {
+    auto& transport = fixture.handoff;
+    CHECK(binding == fixture.creator.binding && slot == transport.slot && transport.address);
+    transport.slot = {};
+    ++transport.retirements;
+    return true;
+}
 }
 namespace dawn::server::transport::process_socket {
 bool udp_source_in_current_process(const state::gameplay::Endpoint& source) noexcept {
@@ -406,6 +620,47 @@ bool lookup_authenticated_route(state::activity::AuthenticationKey, Authenticate
     output = fixture.route; return true;
 }
 bool validate_authenticated_route(const AuthenticatedRoute&) noexcept { return !fixture.routeChanges; }
+bool register_peer_address(state::activity::AuthenticationKey owner, std::span<const std::byte> address,
+                           PeerAddressHandle& out) noexcept {
+    auto& transport = fixture.handoff;
+    CHECK(owner == fixture.route.handle.owner && !transport.address);
+    CHECK(address.size() == transport.alias.size());
+    std::copy(address.begin(), address.end(), transport.alias.begin());
+    out = transport.address = {owner, 7};
+    return true;
+}
+bool release_route(RouteHandle route) noexcept {
+    fixture.handoff.releasedContext = route;
+    return true;
+}
+bool revoke_peer_address(PeerAddressHandle address) noexcept {
+    auto& transport = fixture.handoff;
+    CHECK(transport.address == address && !transport.slot);
+    transport.address = {};
+    ++transport.revocations;
+    return true;
+}
+}
+namespace dawn::server::gameplay::endpoint {
+bool register_routed_consumer(RoutedConsumer consumer) noexcept {
+    CHECK(consumer != nullptr);
+    fixture.handoff.ingress = consumer;
+    return true;
+}
+void unregister_routed_consumer(RoutedConsumer consumer) noexcept {
+    CHECK(!fixture.handoff.ingress || fixture.handoff.ingress == consumer);
+    fixture.handoff.ingress = nullptr;
+}
+RoutedSendResult send_resolved_on_route(const resolution::AuthenticatedRoute& route,
+                                      std::span<const std::byte> payload) noexcept {
+    auto& transport = fixture.handoff;
+    CHECK(route.peerAddress == transport.address && transport.slot);
+    transport.deliveredRoute = route;
+    const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size());
+    transport.delivered.push_back(make_frame(mp::WorldFrameKind::datagram, bytes));
+    return RoutedSendResult::sent;
+}
+state::gameplay::Endpoint advertised() noexcept { return {0x7F000001, 30976}; }
 }
 namespace dawn::server::gameplay::peer {
 bool snapshot_resolved_connect(const resolution::AuthenticatedRoute& route, ResolvedConnectObservation& output) noexcept {
@@ -456,12 +711,35 @@ bool respond_world_probe(const WorldProbeEvent&, bool ready) noexcept {
     fixture.guestReady = ready;
     return true;
 }
+bool open_world_handoff(const WorldProbeEvent& event) noexcept {
+    auto& transport = fixture.handoff;
+    CHECK(!transport.channelCurrent);
+    transport.token = event.token;
+    transport.channelCurrent = true;
+    ++transport.opens;
+    return true;
 }
-namespace dawn::core::multiplayer::paired_tower {
-void begin(const WorldProbeEvent&, const activity_binding::WorldObservation& world,
-           const tower_player::Publication& player) noexcept {
-    CHECK(player.identity.memberKey == world.human.creatorMachineId && player.identity.accountSoid != 0);
-    ++fixture.handoffs;
+bool world_handoff_current(const WorldProbeToken& token) noexcept {
+    return fixture.handoff.channelCurrent && fixture.handoff.token == token;
+}
+bool send_world_frame(const WorldProbeToken& token, WorldFrameKind kind, std::span<const std::uint8_t> bytes) noexcept {
+    if (!world_handoff_current(token) || !fixture.handoff.canSend) return false;
+    fixture.handoff.outgoing.push_back(make_frame(kind, bytes));
+    return true;
+}
+bool take_world_frame(const WorldProbeToken& token, WorldFrame& frame) noexcept {
+    auto& incoming = fixture.handoff.incoming;
+    if (!world_handoff_current(token) || incoming.empty()) return false;
+    frame = incoming.front();
+    incoming.pop_front();
+    return true;
+}
+void close_world_handoff(const WorldProbeToken& token) noexcept {
+    auto& transport = fixture.handoff;
+    CHECK(token == transport.token);
+    transport.channelCurrent = false;
+    transport.incoming.clear();
+    ++transport.closes;
 }
 }
 namespace dawn::core::log {
@@ -485,9 +763,9 @@ void write(Channel, Level, std::string_view line) noexcept {
 }
 
 int main() {
-    boundary_tests(); lifetime_tests(); world_binding_tests(); world_probe_tests(); player_wire_tests();
+    boundary_tests(); lifetime_tests(); world_binding_tests(); world_probe_tests(); player_wire_tests(); paired_tower_tests();
     CHECK(SetEnvironmentVariableW(L"DAWN_ACTIVITY_BINDING_TRACE", nullptr) != FALSE);
     reset(); binding::service(100); binding::reset();
     CHECK(fixture.creatorCalls == 0 && fixture.logs == 0);
-    std::printf("PASS: %u activity binding boundary checks; no gameplay admission\n", checks);
+    std::printf("PASS: %u activity binding and paired Tower controller checks\n", checks);
 }

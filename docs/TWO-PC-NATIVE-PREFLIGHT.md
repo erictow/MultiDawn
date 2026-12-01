@@ -89,9 +89,13 @@ server information logging in the test settings.
 
 The native test logs the handoff as `ev=paired_tower` and each committed
 roster update as `ev=paired_membership`. Look for `remote_member` staged,
-`wire` published, the authenticated `local_human_route`, and a
-`game_datagram` sent and delivered on each PC. Visible movement in both
-directions is Milestone 3's acceptance test.
+`wire` published, address resolution with `purpose=human`, the authenticated
+`local_human_route`, and a `game_datagram` sent and delivered on each PC.
+A `stage=wait` record identifies the point where progress stopped.
+The runtime briefly pauses forwarding to retry an inconclusive Tower
+observation. It retires the connection if the world changes or the observation
+fails to recover. Visible movement in both directions is Milestone 3's
+acceptance test.
 
 ### First two-PC run
 

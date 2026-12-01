@@ -19,6 +19,8 @@ using World = activity_binding::WorldObservation;
 
 constexpr std::uint64_t kLeaseMs = 5'000;
 constexpr std::uint64_t kRecheckMs = 400;
+constexpr std::uint64_t kObservationGraceMs = 750;
+constexpr std::uint64_t kProgressNoticeMs = 10'000;
 constexpr std::uint32_t kAliasBase = 0x7F400000U;
 constexpr std::uint32_t kAliasCount = 0x3FFFFEU;
 struct Session {
@@ -26,11 +28,11 @@ struct Session {
     World local{};
     tower_player::Publication player{}, partner{};
     tower_player::Bytes publication{};
-    std::uint64_t generation{}, lastCheck{}, leaseDeadline{};
+    std::uint64_t generation{}, lastCheck{}, leaseDeadline{}, pausedAt{}, progressAt{};
     resolver::PeerAddressHandle address{};
     resolver::AuthenticatedRoute route{};
     world_roster::SlotHandle slot{};
-    bool sentPublication{}, sentTraffic{}, receivedTraffic{};
+    bool sentPublication{}, sentTraffic{}, receivedTraffic{}, progressReported{};
     // A peer may initiate its native connection before this game's first UDP packet.
     std::array<WorldFrame, 8> early{};
     std::size_t earlyCount{};
@@ -51,15 +53,26 @@ void close_session() noexcept {
     g_session = {};
 }
 
-bool still_in_world(const Session& session, std::uint64_t now) noexcept {
+enum class WorldCheck { current, retry, changed };
+
+WorldCheck check_world(const Session& session, std::uint64_t now) noexcept {
     World current{};
     const auto& was = session.local;
-    if (activity_binding::inspect_world(now, current) != activity_binding::Result::observed
-        || current.creator != was.creator || current.host != was.host || current.world != was.world
+    using activity_binding::Result;
+    const auto result = activity_binding::inspect_world(now, current);
+    if (result != Result::observed) {
+        if (result == Result::changed || result == Result::noWorldHuman || result == Result::ambiguousWorldHuman) {
+            bap::CreatorActivitySnapshot creator{};
+            if (bap::snapshot_creator_activity(was.creator.binding, creator) && creator == was.creator
+                && resolver::validate_authenticated_route(was.route)) return WorldCheck::retry;
+        }
+        return WorldCheck::changed;
+    }
+    if (current.creator != was.creator || current.host != was.host || current.world != was.world
         || current.lineageGeneration != was.lineageGeneration || current.route.handle != was.route.handle
         || current.route.source.address != was.route.source.address || current.route.source.port != was.route.source.port
         || current.human.creatorMachineId != was.human.creatorMachineId
-        || current.human.playerId != was.human.playerId) return false;
+        || current.human.playerId != was.human.playerId) return WorldCheck::changed;
     // Existing witnesses may gain other members after the row is applied. Require
     // two continuing managers and their local player slots, not a frozen roster.
     unsigned witnesses{};
@@ -70,10 +83,11 @@ bool still_in_world(const Session& session, std::uint64_t now) noexcept {
             && a.memberIndex == b.memberIndex && a.member.playerSlot == b.member.playerSlot) ++witnesses;
     }
     bap::LocalClientIdentitySnapshot receipt{};
-    return witnesses >= 2 && bap::snapshot_creator_client_identity(current.creator.binding, receipt)
+    const bool owned = witnesses >= 2 && bap::snapshot_creator_client_identity(current.creator.binding, receipt)
         && receipt.binding == current.creator.binding && receipt.lineage == current.creator.lineage
         && receipt.publication.hostRegion == current.creator.hostRegion && receipt.publication.receipt.revision
         && receipt.publication.receipt.raw == session.player.identity;
+    return owned ? WorldCheck::current : WorldCheck::changed;
 }
 
 bool install_member(const tower_player::Publication& player, std::uint64_t now) noexcept {
@@ -81,7 +95,10 @@ bool install_member(const tower_player::Publication& player, std::uint64_t now) 
     if (session.slot) return session.partner == player;
     const auto& local = session.player.identity;
     if (player.identity.memberKey == local.memberKey || player.identity.joinIdentity == local.joinIdentity
-        || player.identity.memberKey == session.local.world.controlMachineId) return false;
+        || player.identity.memberKey == session.local.world.controlMachineId) {
+        report("ev=paired_tower stage=remote_member result=identity_conflict");
+        return false;
+    }
 
     world_roster::Peer peer{};
     peer.human = tower_player::member(player);
@@ -95,7 +112,10 @@ bool install_member(const tower_player::Publication& player, std::uint64_t now) 
     descriptor::write_net_addr(kAliasBase + static_cast<std::uint32_t>(session.generation),
                                port, peer.human.address);
     if (!resolver::register_peer_address(session.local.route.handle.owner, peer.human.address,
-                                         peer.registeredAddress)) return false;
+                                         peer.registeredAddress)) {
+        report("ev=paired_tower stage=remote_member result=address_registration_refused");
+        return false;
+    }
     if (!bap::stage_paired_world_member(session.local.creator, session.local.route, peer, session.slot)) {
         (void)resolver::revoke_peer_address(peer.registeredAddress);
         return false;
@@ -103,6 +123,8 @@ bool install_member(const tower_player::Publication& player, std::uint64_t now) 
     session.partner = player;
     session.address = peer.registeredAddress;
     session.leaseDeadline = peer.deadline;
+    session.progressAt = now;
+    session.progressReported = false;
     report("ev=paired_tower stage=remote_member result=staged");
     return true;
 }
@@ -113,13 +135,22 @@ endpoint::RoutedIngressResult ingress(const resolver::AuthenticatedRoute& route,
     if (route.purpose != resolver::RoutePurpose::human) return Decision::unhandled;
     const std::lock_guard lock(g_lock);
     auto& s = g_session;
-    if (!s.slot || s.address != route.peerAddress || route.handle.owner != s.address.owner
+    if (!s.slot || s.pausedAt || !route.handle || s.address != route.peerAddress || route.handle.owner != s.address.owner
         || now >= s.leaseDeadline || !world_handoff_current(s.token)
         || data.empty() || data.size() > kWorldFrameMaxBytes) return Decision::rejected;
-    if (!s.route.handle) {
+    if (s.route.handle != route.handle) {
+        if (s.route.handle && route.handle.generation <= s.route.handle.generation) return Decision::rejected;
         if (!server::transport::process_socket::udp_source_in_current_process(route.source)) return Decision::rejected;
+        // The game can request fresh address material during a native retry.
+        // Only the same registration can advance to a newer authenticated context.
+        const auto previous = s.route.handle;
         s.route = route;
-        report("ev=paired_tower stage=local_human_route result=authenticated");
+        if (previous) (void)resolver::release_route(previous);
+        s.sentTraffic = s.receivedTraffic = false;
+        s.progressAt = now;
+        s.progressReported = false;
+        report(previous ? "ev=paired_tower stage=local_human_route result=renewed"
+                        : "ev=paired_tower stage=local_human_route result=authenticated");
     }
     if (s.route.handle != route.handle || s.route.source.address != route.source.address
         || s.route.source.port != route.source.port) return Decision::rejected;
@@ -141,6 +172,16 @@ bool deliver(Session& session, const WorldFrame& frame) noexcept {
     if (!session.receivedTraffic) report("ev=paired_tower stage=game_datagram result=delivered");
     session.receivedTraffic = true;
     return true;
+}
+
+void report_stalled_progress(Session& session, std::uint64_t now) noexcept {
+    if (session.progressReported || now < session.progressAt || now - session.progressAt < kProgressNoticeMs
+        || (session.sentTraffic && session.receivedTraffic)) return;
+    session.progressReported = true;
+    if (!session.sentPublication) report("ev=paired_tower stage=wait result=channel_open");
+    else if (!session.slot) report("ev=paired_tower stage=wait result=partner_publication");
+    else if (!session.route.handle) report("ev=paired_tower stage=wait result=native_human_route");
+    else report("ev=paired_tower stage=wait result=two_way_datagrams");
 }
 } // namespace
 
@@ -172,24 +213,49 @@ void service(std::uint64_t now) noexcept {
     const std::lock_guard lock(g_lock);
     auto& s = g_session;
     if (!s.generation) return;
+    if (s.progressAt == 0) s.progressAt = now;
     if (!world_handoff_current(s.token)) {
         report("ev=paired_tower stage=close result=channel_closed");
         close_session();
         return;
     }
-    if (s.lastCheck == 0 || now < s.lastCheck || now - s.lastCheck >= kRecheckMs) {
-        if (!still_in_world(s, now) || (s.slot && !bap::renew_paired_world_member(
-            s.local.creator.binding, s.slot, now + kLeaseMs))) {
-            report("ev=paired_tower stage=close result=world_or_lease_changed");
+    if (s.pausedAt && (now < s.pausedAt || now - s.pausedAt >= kObservationGraceMs
+        || (s.slot && now >= s.leaseDeadline))) {
+        report("ev=paired_tower stage=close result=world_observation_lost");
+        close_session();
+        return;
+    }
+    if (s.pausedAt || s.lastCheck == 0 || now < s.lastCheck || now - s.lastCheck >= kRecheckMs) {
+        const auto check = check_world(s, now);
+        if (check == WorldCheck::retry) {
+            if (!s.pausedAt) {
+                s.pausedAt = now;
+                report("ev=paired_tower stage=world_check result=retrying");
+            }
+            return;
+        }
+        if (check == WorldCheck::changed) {
+            report("ev=paired_tower stage=close result=world_changed");
             close_session();
             return;
         }
+        if (s.slot && !bap::renew_paired_world_member(s.local.creator.binding, s.slot, now + kLeaseMs)) {
+            report("ev=paired_tower stage=close result=membership_lease_lost");
+            close_session();
+            return;
+        }
+        if (s.pausedAt) report("ev=paired_tower stage=world_check result=resumed");
+        s.pausedAt = 0;
         if (s.slot) s.leaseDeadline = now + kLeaseMs;
         s.lastCheck = now;
     }
     if (!s.sentPublication) {
         s.sentPublication = send_world_frame(s.token, WorldFrameKind::publication, s.publication);
-        if (s.sentPublication) report("ev=paired_tower stage=local_member result=sent");
+        if (s.sentPublication) {
+            s.progressAt = now;
+            s.progressReported = false;
+            report("ev=paired_tower stage=local_member result=sent");
+        }
     }
     if (s.route.handle && s.earlyCount) {
         for (std::size_t i = 0; i < s.earlyCount; ++i) {
@@ -217,12 +283,14 @@ void service(std::uint64_t now) noexcept {
         close_session();
         return;
     }
+    report_stalled_progress(s, now);
 }
 
 const char* status(std::string_view ticket) noexcept {
     const std::lock_guard lock(g_lock);
     const auto& s = g_session;
     if (!s.generation || (!ticket.empty() && ticket != s.token.ticket.data())) return nullptr;
+    if (s.pausedAt) return "Checking your Guardian's Tower connection";
     if (s.receivedTraffic && s.sentTraffic) return "Exchanging Tower gameplay packets";
     if (s.route.handle) return "Connecting the Guardians' gameplay channels";
     if (s.slot) return "Waiting for the game to connect to your partner";

@@ -121,10 +121,9 @@ private:
     return nullptr;
 }
 
-[[nodiscard]] const PeerAddress* registered_address(state::activity::AuthenticationKey owner,
-                                                    const codec::NetAddr& address) noexcept {
+[[nodiscard]] const PeerAddress* registered_address(const codec::NetAddr& address) noexcept {
     for (const auto& entry : g_peerAddresses) {
-        if (static_cast<bool>(entry.handle) && entry.handle.owner == owner && entry.address == address) {
+        if (static_cast<bool>(entry.handle) && entry.address == address) {
             return &entry;
         }
     }
@@ -302,8 +301,13 @@ bool resolve_address(state::activity::AuthenticationKey owner,
                 if (static_cast<bool>(entry.handle) && same_address_body(entry.address, expected)) { return false; }
             }
         } else {
-            const auto* registered = registered_address(owner, parsed.address);
+            const auto* registered = registered_address(parsed.address);
             if (registered == nullptr) { return false; }
+            if (registered->handle.owner != owner) {
+                report(core::log::Level::info,
+                       "ev=gameplay stage=address_resolution result=rejected purpose=human reason=owner_mismatch");
+                return false;
+            }
             peerAddress = registered->handle;
         }
     }
@@ -367,9 +371,13 @@ bool resolve_address(state::activity::AuthenticationKey owner,
     ++g_statistics.created;
     std::copy_n(encoded.begin(), size, response.begin());
     written = size;
-    report(core::log::Level::info,
-           "ev=gameplay stage=address_resolution result=created connection=%u route=%u capability=%u",
-           owner.connection.connectionId, candidate.tag, parsed.capability);
+    if (control) {
+        report(core::log::Level::info,
+               "ev=gameplay stage=address_resolution result=created connection=%u route=%u capability=%u purpose=control",
+               owner.connection.connectionId, candidate.tag, parsed.capability);
+    } else {
+        report(core::log::Level::info, "ev=gameplay stage=address_resolution result=created purpose=human");
+    }
     return true;
 }
 
@@ -426,9 +434,11 @@ PacketResult unwrap(const state::gameplay::Endpoint& source,
     written = size;
     matched = {{context->owner, context->generation}, context->peer, context->purpose, context->peerAddress};
     ++g_statistics.opened;
-    if (first) {
+    if (first && context->purpose == RoutePurpose::human) {
+        report(core::log::Level::info, "ev=gameplay stage=resolved_route result=authenticated purpose=human");
+    } else if (first) {
         report(core::log::Level::info,
-               "ev=gameplay stage=resolved_route result=authenticated route=%u peer=0x%08X:%u",
+               "ev=gameplay stage=resolved_route result=authenticated route=%u peer=0x%08X:%u purpose=control",
                context->tag, from.address, static_cast<unsigned>(from.port));
     }
     return PacketResult::complete;

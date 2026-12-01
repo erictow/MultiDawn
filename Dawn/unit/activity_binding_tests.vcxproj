@@ -7,6 +7,11 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup><OutDir>$(ProjectDir)..\..\build\unit\activity_binding\</OutDir><IntDir>$(OutDir)obj\</IntDir><TargetName>activity_binding_tests</TargetName></PropertyGroup>
   <ItemDefinitionGroup><ClCompile><LanguageStandard>stdcpp20</LanguageStandard><WarningLevel>Level4</WarningLevel><TreatWarningAsError>true</TreatWarningAsError><ConformanceMode>true</ConformanceMode><RuntimeLibrary>MultiThreaded</RuntimeLibrary><Optimization>MaxSpeed</Optimization><PreprocessorDefinitions>NOMINMAX;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile><Link><SubSystem>Console</SubSystem></Link></ItemDefinitionGroup>
-  <ItemGroup><ClCompile Include="activity_binding_tests.cpp" /><ClCompile Include="..\src\core\multiplayer\activity_binding.cpp" /></ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="activity_binding_tests.cpp" />
+    <ClCompile Include="..\src\core\multiplayer\activity_binding.cpp" />
+    <ClCompile Include="..\src\core\multiplayer\paired_tower.cpp" />
+    <ClCompile Include="..\src\middleware\gameplay\descriptor\join_descriptor.cpp" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

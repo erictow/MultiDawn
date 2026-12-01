@@ -48,11 +48,12 @@ stale registration or route. `revoke_peer_address` clears that registration and
 all of its contexts while preserving control and other peer contexts. Owner
 release and reset clear the associated registrations too.
 
-Both address kinds still resolve to the configured embedded transport endpoint.
-This API exports no keys, changes no account service or outbound-network policy,
-and has no social/companion RPC. A future trusted runtime caller must first
-validate the player/activity grant and own revocation and deadline handling.
-No production caller currently registers a human address.
+Both address kinds resolve to the configured embedded transport endpoint.
+The Tower handoff registers a local address after verifying the accepted invite
+and matching activity. The controller owns the registration and its deadline.
+The resolver logs creation and first authentication with `purpose=human`. An
+exact human address requested by a different BAP owner yields
+`reason=owner_mismatch`.
 
 ## Internal receive boundary
 
@@ -65,11 +66,11 @@ can send a protected reply synchronously. Its decisions are:
 - `handled`: the consumer completed its work; do not dispatch to the control peer.
 - `rejected`: discard the packet without any control/legacy fallback.
 
-Unknown decisions also stop dispatch. No production code currently installs a
-human-route consumer. The callback is a transport extension, not authorization.
-A future relay must validate its own current grant, identities and exact
-per-human requested native address before accepting a packet.
-An unclaimed human packet is discarded even when no consumer is installed.
+Unknown decisions also stop dispatch. The Tower consumer checks its current
+invite channel, local world lease, and exact human address registration before
+forwarding a packet. A retry can replace the route with a newer authenticated
+context for that registration after the originating UDP socket is checked.
+The previous context is retired. Unclaimed human packets are discarded.
 
 Registration is allowed only on a ready embedded socket. It cannot replace a
 different consumer. Unregistration and shutdown clear registration but do not
