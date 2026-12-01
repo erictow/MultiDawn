@@ -50,4 +50,4 @@ The component suites cover:
 
 The live probe correctly reported `no_managed_group` for that distinct world
 path; this does not reject or authorize the actual world connection. None of
-these checks completes [multiplayer milestone 1](MULTIPLAYER-MILESTONES.md).
+these checks completes [multiplayer Milestone 3](MULTIPLAYER-MILESTONES.md).

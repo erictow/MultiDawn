@@ -1,6 +1,6 @@
 # Explicit native routes
 
-Milestone 1 needs a control connection and real human peer connections to coexist.
+Milestone 3 needs a control connection and real human peer connections to coexist.
 One native UDP socket can own several authenticated resolver contexts. Choosing
 the latest context for its IP/port cannot identify which virtual peer should
 receive a reply.

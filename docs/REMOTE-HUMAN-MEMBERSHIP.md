@@ -97,5 +97,5 @@ properties and connection fields the game needs. See the
 [local-profile activity handoff](LOCAL-PROFILE-ACTIVITY-HANDOFF.md) and
 [explicit route contract](EXPLICIT-NATIVE-ROUTES.md).
 
-Milestone 1 still requires two real PCs to share an activity and display each
+Milestone 3 still requires two real PCs to share an activity and display each
 other's Guardian and live movement. Codec tests do not pass that milestone.

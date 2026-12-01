@@ -73,7 +73,7 @@ increment, not 31 percent loss or evidence that the local network failed. These
 observations do not justify changing receive windows or suppressing ID4, and
 they do not establish that a second human's gameplay payload will be accepted.
 
-## Remaining milestone 1 work
+## Native connection evidence for Milestone 3
 
 For bounded schema captures, `DAWN_ACTIVITY_BINDING_TRACE=1` also permits at most
 eight `native_world_stack` events from the already installed connection hook.

@@ -27,9 +27,9 @@ presets together. The game itself is not included.
 `production` is this fork's default branch and contains the launcher and native
 connection test tools.
 
-The [multiplayer milestones](docs/MULTIPLAYER-MILESTONES.md) are two players in
-one shared activity first, then a three-player fireteam, then six-player raid
-support and project completion. Milestone 1 is the current target.
+The current target is Milestone 3, two players in one Tower instance.
+Milestone 4 is a full three-player fireteam. Milestone 5 is six-player raid
+compatibility. See the [multiplayer milestones](docs/MULTIPLAYER-MILESTONES.md).
 
 This fork adds a portable Windows launcher with solo Play, a Multiplayer switch,
 and Host/Join pair codes, saved MultiDawn friends, and optional LAN/VPN IPv4

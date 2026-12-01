@@ -91,7 +91,7 @@ The native test logs the handoff as `ev=paired_tower` and each committed
 roster update as `ev=paired_membership`. Look for `remote_member` staged,
 `wire` published, the authenticated `local_human_route`, and a
 `game_datagram` sent and delivered on each PC. Visible movement in both
-directions is milestone 1's acceptance test.
+directions is Milestone 3's acceptance test.
 
 ### First two-PC run
 
